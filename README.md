@@ -85,3 +85,9 @@ dotnet test  qairt-tui.slnx
   directory accordingly.
 - The setup screen installs the `geniex` package from **TestPyPI** (Qualcomm's current distribution
   channel for it). Review what that installs before running this tool in a sensitive environment.
+
+## License
+
+qairt-tui is licensed under the [MIT License](LICENSE). Third-party dependencies retain their own
+licenses (all permissive — MIT, BSD-2-Clause, and Apache-2.0) — see
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for attributions.

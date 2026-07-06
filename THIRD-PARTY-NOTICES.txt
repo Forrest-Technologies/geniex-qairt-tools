@@ -1,0 +1,91 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+============================================
+
+qairt-tui (the "Software") is licensed under the MIT License (see LICENSE).
+The Software incorporates the following third-party components, each under its
+own license. This file reproduces the required attributions. It is provided for
+convenience and to satisfy the attribution requirements of these licenses when
+the Software is distributed in compiled (binary) form.
+
+Nothing here is copyleft; none of these licenses impose obligations on the
+Software's own MIT-licensed source code beyond attribution.
+
+------------------------------------------------------------------------------
+1. SharpConsoleUI 2.5.9
+   Copyright (c) Nick Protopapas and contributors
+   License: MIT
+   https://github.com/nickprotop/ConsoleEx
+
+2. Spectre.Console 0.55.0 (incl. Spectre.Console.Ansi)
+   Copyright (c) Patrik Svensson, Phil Scott, Nils Andresen and contributors
+   License: MIT
+   https://github.com/spectreconsole/spectre.console
+
+3. Wcwidth.Sources 4.0.1
+   Copyright (c) Spectre Console contributors
+   License: MIT
+   https://github.com/spectreconsole/wcwidth
+
+4. AngleSharp 1.4.0 and AngleSharp.Css 1.0.0-beta.213
+   Copyright (c) AngleSharp (Florian Rappl) and contributors
+   License: MIT
+   https://anglesharp.github.io/
+
+5. Microsoft.Extensions.* 10.0.0
+   (DependencyInjection, Logging, Http, Options, Configuration, Primitives,
+    Diagnostics, and their Abstractions — direct and transitive)
+   Copyright (c) .NET Foundation and Contributors
+   License: MIT
+   https://github.com/dotnet/runtime
+
+------------------------------------------------------------------------------
+6. Markdig 0.41.3
+   Copyright (c) Alexandre Mutel and contributors
+   License: BSD-2-Clause
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+7. SixLabors.ImageSharp 3.1.12
+   Copyright (c) Six Labors
+   License: Six Labors Split License, Version 1.0 (June 2022)
+
+   Consumed by qairt-tui exclusively as a TRANSITIVE dependency (pulled in by
+   SharpConsoleUI); qairt-tui declares no direct dependency on it. Under the
+   Six Labors Split License, the Work is licensed under the Apache License,
+   Version 2.0 when consumed as a Transitive Package Dependency and/or for use
+   in software distributed under an Open Source license (qairt-tui is MIT).
+   qairt-tui therefore uses ImageSharp under the Apache License, Version 2.0;
+   no Six Labors Commercial License is required.
+
+   Apache-2.0 license text: https://www.apache.org/licenses/LICENSE-2.0
+   Six Labors Split License: https://github.com/SixLabors/ImageSharp/blob/main/LICENSE
+
+   This product includes software developed by Six Labors
+   (https://sixlabors.com), licensed to the recipient under the Apache License,
+   Version 2.0. You may not use these files except in compliance with that
+   License. Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+   WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+------------------------------------------------------------------------------
+End of third-party notices.
