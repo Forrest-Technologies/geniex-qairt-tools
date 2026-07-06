@@ -8,6 +8,23 @@ This is a from-scratch C# rewrite of the original PowerShell `gqt` console, buil
 [**SharpConsoleUI**](https://github.com/nickprotop/ConsoleEx) (compositor windows, dialogs, toasts,
 Spectre.Console markup, Markdig markdown) at 1:1 feature parity — and hardened.
 
+[![Latest release](https://img.shields.io/github/v/release/Forrest-Technologies/geniex-qairt-tools?sort=semver&label=download)](https://github.com/Forrest-Technologies/geniex-qairt-tools/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4.svg)](https://dotnet.microsoft.com/)
+
+## Download
+
+Grab the **[latest release](https://github.com/Forrest-Technologies/geniex-qairt-tools/releases/latest)**,
+unzip, and run `qairt-tui.exe` — it's self-contained, so **no .NET install is required**.
+
+| Your machine | Download |
+|---|---|
+| **Snapdragon X Elite / X2 Elite** (Windows on ARM) | `qairt-tui-<version>-win-arm64.zip` |
+| **Intel / AMD** (Windows x64) | `qairt-tui-<version>-win-x64.zip` |
+
+Preview builds (tagged `…-preview`) are cut from `develop`; stable builds from `main`. Prefer to
+build from source instead? See [Run it](#run-it) and [Build & test](#build--test).
+
 ## Run it
 
 ```bash
