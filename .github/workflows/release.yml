@@ -1,0 +1,104 @@
+name: build-and-release
+
+# Builds qairt-tui and publishes a ready-to-use, self-contained folder (zipped)
+# as a GitHub Release whenever a PR lands on develop or main.
+#   - merge to develop -> prerelease  tag  YYYY.MM.DD-preview
+#   - merge to main    -> release     tag  YYYY.MM.DD
+# The Snapdragon X2 Elite target is win-arm64; win-x64 is built for convenience.
+
+on:
+  push:
+    branches: [develop, main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Compute version
+        id: ver
+        shell: bash
+        run: |
+          date="$(date -u +'%Y.%m.%d')"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            full="$date"; prerelease=false; channel=stable
+          else
+            full="$date-preview"; prerelease=true; channel=preview
+          fi
+          # Assembly Version must be numeric (strip leading zeros from month/day).
+          num="$(date -u +'%Y.%-m.%-d').0"
+          {
+            echo "full=$full"
+            echo "num=$num"
+            echo "prerelease=$prerelease"
+            echo "channel=$channel"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $full (assembly $num, $channel)"
+
+      - name: Test
+        run: dotnet test qairt-tui.slnx -c Release
+
+      - name: Publish self-contained folders
+        shell: bash
+        run: |
+          for rid in win-arm64 win-x64; do
+            dotnet publish src/QairtTui.App/QairtTui.App.csproj \
+              -c Release -r "$rid" --self-contained true \
+              -p:Version=${{ steps.ver.outputs.num }} \
+              -p:InformationalVersion=${{ steps.ver.outputs.full }} \
+              -p:DebugType=none -p:DebugSymbols=false \
+              -o "artifacts/$rid"
+            cp README.md LICENSE THIRD-PARTY-NOTICES.txt "artifacts/$rid/" 2>/dev/null || true
+          done
+
+      - name: Package zips
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.full }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($rid in @('win-arm64','win-x64')) {
+            Compress-Archive -Path "artifacts/$rid/*" `
+              -DestinationPath "dist/qairt-tui-$ver-$rid.zip" -Force
+          }
+          Get-ChildItem dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.ver.outputs.full }}"
+          # Idempotent: replace an existing same-day release/tag on re-run.
+          gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
+          notes="Automated ${{ steps.ver.outputs.channel }} build from \`${{ github.ref_name }}\` (${GITHUB_SHA:0:7}).
+
+          **Ready to use** — download the zip for your CPU, unzip, and run \`qairt-tui.exe\`. Self-contained: no .NET install required.
+          - \`win-arm64\` — Snapdragon X Elite / X2 Elite (the intended target)
+          - \`win-x64\` — Intel/AMD Windows"
+          flag=""
+          if [ "${{ steps.ver.outputs.prerelease }}" = "true" ]; then flag="--prerelease"; fi
+          gh release create "$tag" dist/*.zip \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "$notes" \
+            $flag
