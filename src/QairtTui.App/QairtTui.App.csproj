@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>QairtTui.App</RootNamespace>
+    <AssemblyName>qairt-tui</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\QairtTui.Models\QairtTui.Models.csproj" />
+    <ProjectReference Include="..\QairtTui.Domain\QairtTui.Domain.csproj" />
+    <ProjectReference Include="..\QairtTui.Repositories\QairtTui.Repositories.csproj" />
+    <ProjectReference Include="..\QairtTui.Infrastructure\QairtTui.Infrastructure.csproj" />
+    <ProjectReference Include="..\QairtTui.Services\QairtTui.Services.csproj" />
+    <ProjectReference Include="..\QairtTui.Shared\QairtTui.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SharpConsoleUI" />
+    <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Logging" />
+    <PackageReference Include="Microsoft.Extensions.Http" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+
+</Project>

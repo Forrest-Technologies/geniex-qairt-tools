@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>QairtTui.Domain</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\QairtTui.Models\QairtTui.Models.csproj" />
+    <ProjectReference Include="..\QairtTui.Shared\QairtTui.Shared.csproj" />
+  </ItemGroup>
+
+</Project>

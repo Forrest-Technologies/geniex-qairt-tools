@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>QairtTui.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\QairtTui.Models\QairtTui.Models.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.Domain\QairtTui.Domain.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.Repositories\QairtTui.Repositories.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.Infrastructure\QairtTui.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.Services\QairtTui.Services.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.App\QairtTui.App.csproj" />
+    <ProjectReference Include="..\..\src\QairtTui.Shared\QairtTui.Shared.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+</Project>

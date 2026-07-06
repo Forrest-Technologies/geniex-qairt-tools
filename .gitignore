@@ -1,0 +1,16 @@
+## .NET
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+artifacts/
+.vs/
+
+## Rider / VS Code
+.idea/
+.vscode/
+
+## Publish output
+publish/
+*.nupkg

@@ -1,0 +1,17 @@
+<Solution>
+
+  <Folder Name="/src/">
+    <Project Path="src/QairtTui.Models/QairtTui.Models.csproj" />
+    <Project Path="src/QairtTui.Shared/QairtTui.Shared.csproj" />
+    <Project Path="src/QairtTui.Domain/QairtTui.Domain.csproj" />
+    <Project Path="src/QairtTui.Repositories/QairtTui.Repositories.csproj" />
+    <Project Path="src/QairtTui.Infrastructure/QairtTui.Infrastructure.csproj" />
+    <Project Path="src/QairtTui.Services/QairtTui.Services.csproj" />
+    <Project Path="src/QairtTui.App/QairtTui.App.csproj" />
+  </Folder>
+
+  <Folder Name="/tests/">
+    <Project Path="tests/QairtTui.Tests/QairtTui.Tests.csproj" />
+  </Folder>
+
+</Solution>

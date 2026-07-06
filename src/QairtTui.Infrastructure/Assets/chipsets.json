@@ -1,0 +1,51 @@
+{
+  "_comment": "Qualcomm chipset identifiers used by qai-hub-models --chipset and by release_assets.json chipset_assets keys. 'X2 Elite Extreme' is a performance bin of the X2 Elite platform; it has NO separate build target -- target qualcomm-snapdragon-x2-elite.",
+  "recommended_for_this_machine": "qualcomm-snapdragon-x2-elite",
+  "chipsets": [
+    {
+      "id": "qualcomm-snapdragon-x2-elite",
+      "aka": ["Snapdragon X2 Elite", "Snapdragon X2 Elite Extreme"],
+      "class": "Windows on ARM laptop / Copilot+ PC",
+      "notes": "Use this for X2 Elite AND X2 Elite Extreme. Latest gen; supports geniex_qairt (current NPU runtime) and genie (legacy)."
+    },
+    {
+      "id": "qualcomm-snapdragon-x-elite",
+      "aka": ["Snapdragon X Elite"],
+      "class": "Windows on ARM laptop / Copilot+ PC",
+      "notes": "Previous gen. Broad model coverage."
+    },
+    {
+      "id": "qualcomm-snapdragon-8-elite-gen5",
+      "aka": ["Snapdragon 8 Elite Gen 5"],
+      "class": "Android flagship",
+      "notes": ""
+    },
+    {
+      "id": "qualcomm-snapdragon-8-elite",
+      "aka": ["Snapdragon 8 Elite"],
+      "class": "Android flagship",
+      "notes": ""
+    },
+    {
+      "id": "qualcomm-qcs9075",
+      "aka": ["Dragonwing QCS9075"],
+      "class": "IoT / embedded (Linux ARM64)",
+      "notes": ""
+    },
+    {
+      "id": "qualcomm-sa8775p",
+      "aka": ["SA8775P"],
+      "class": "Automotive",
+      "notes": ""
+    }
+  ],
+  "runtimes": {
+    "geniex_qairt": "Current NPU runtime (Qualcomm AI Engine Direct via GenieX). Pre-compiled bundle, NPU only. START HERE.",
+    "genie": "Legacy NPU runtime (classic genie-t2t-run). Works but Qualcomm says 'Genie support will be deprecated soon'.",
+    "geniex_llamacpp": "Universal GGUF via llama.cpp under GenieX. Runs on NPU/GPU/CPU. Use Q4_0 for best Hexagon NPU performance."
+  },
+  "precisions": {
+    "w4a16": "4-bit weights, 16-bit activations. The NPU precision for the pre-exported bundles.",
+    "q4_0": "GGUF 4-bit. Universal (llama.cpp) path."
+  }
+}

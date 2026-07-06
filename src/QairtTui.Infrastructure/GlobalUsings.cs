@@ -1,0 +1,9 @@
+global using System.Text.Json;
+global using Microsoft.Extensions.DependencyInjection;
+global using Microsoft.Extensions.DependencyInjection.Extensions;
+global using Microsoft.Extensions.Logging;
+global using QairtTui.Infrastructure.Logging;
+global using QairtTui.Infrastructure.Persistence;
+global using QairtTui.Models;
+global using QairtTui.Repositories;
+global using QairtTui.Shared;
