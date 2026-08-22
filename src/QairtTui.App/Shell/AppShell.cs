@@ -32,6 +32,16 @@ public sealed class AppShell(
         system.AddWindow(window);
         system.RegisterGlobalShortcut(ConsoleModifiers.Control, ConsoleKey.Q, () => system.RequestExit(0));
 
+        // We run without a taskbar (both framework panels are off), so a minimized window has no
+        // affordance to bring it back — it just vanishes. Disable minimize/maximize on every window
+        // created after the root, including the framework's own dialogs (progress, confirm, prompt)
+        // which we cannot configure through their builders. Close ([X]) and Esc still dismiss them.
+        system.WindowStateService.WindowCreated += (_, e) =>
+        {
+            e.Window.IsMinimizable = false;
+            e.Window.IsMaximizable = false;
+        };
+
         var navigator = new Navigator(system, window, crashLog, loggerFactory.CreateLogger<Navigator>());
         await navigator.Root(screens.Create<MainMenuScreen>());
 

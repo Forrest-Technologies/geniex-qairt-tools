@@ -394,11 +394,8 @@ public sealed class ServerService(
 
         if (OperatingSystem.IsWindows())
         {
-            // cmd /c parses the whole tail as one command line, so build it as a raw string with each
-            // token quoted for cmd and the two append redirections at the end.
-            var command = string.Join(' ', invocation.Select(QuoteForCmd));
             startInfo.FileName = "cmd.exe";
-            startInfo.Arguments = $"/c {command} >> {QuoteForCmd(logPath)} 2>> {QuoteForCmd(errPath)}";
+            startInfo.Arguments = BuildWindowsServeArguments(invocation, logPath, errPath);
         }
         else
         {
@@ -410,6 +407,20 @@ public sealed class ServerService(
         }
 
         return startInfo;
+    }
+
+    /// <summary>
+    /// Builds the <c>cmd.exe</c> argument string for the detached serve launch. The whole command —
+    /// every quoted token plus the two append redirections — is wrapped in ONE outer quote pair.
+    /// This matters: <c>cmd /c</c> otherwise strips the first and last quote on the line, which
+    /// corrupts an executable path containing spaces (the real geniex lives in "…\GenieX CLI\…").
+    /// With the outer wrap, cmd removes exactly that outer pair and the inner quoting survives, so
+    /// both the spaced path and the redirections are parsed correctly.
+    /// </summary>
+    public static string BuildWindowsServeArguments(IReadOnlyList<string> invocation, string logPath, string errPath)
+    {
+        var command = string.Join(' ', invocation.Select(QuoteForCmd));
+        return $"/c \"{command} >> {QuoteForCmd(logPath)} 2>> {QuoteForCmd(errPath)}\"";
     }
 
     private static string QuoteForCmd(string value) =>
