@@ -27,6 +27,9 @@ Measured end to end through the router on 2026-12-27, three experts, one-line qu
 | --- | ---: | ---: | ---: |
 | OpenCode (`opencode run`) | 15,434 tokens | 556 s | 3 s |
 | Pi (`pi -p`) | 3,194 tokens | 66 s | 1 s |
+| DeepSeek harness (desktop app, new session) | 10,982 tokens | 370 s | not measured |
+
+The harness gave up on its first request after about 4.5 minutes and retried by itself. The retry found 10,366 tokens already read and finished in 36 s, so the turn completed with one visible "retried model request". Prompts much longer than that will need more than one retry.
 
 OpenCode's second turn included its title request (a different, 450-token prompt) between the two main requests; the 15K-token prompt came back from the RAM prompt cache and only 10 new tokens were read.
 
@@ -87,7 +90,7 @@ In the profile's `cordis.patch.yml`, under the provider that points at the route
     - text
 ~~~
 
-and a compaction policy so the 32K window is not overrun:
+and a compaction policy so the 32K window is not overrun. Keep exactly one policy per provider and model: with two, the harness rejects the whole config and every new session shows "Session unavailable".
 
 ~~~yaml
 - provider: <router provider id>
