@@ -84,7 +84,8 @@
         "A16_XLOOK_D": "0",
         "A16_XPROFILE": "{model}\\round5\\experts.profile"
       },
-      "persistKv": true
+      "persistKv": true,
+      "slimPrompt": true
     },
     {
       "id": "deepseek-v41-flash-uncensored-x2-fast",
@@ -170,7 +171,8 @@
         "A16_XLOOK_D": "0",
         "A16_XPROFILE": "{model}\\round5\\experts.profile"
       },
-      "persistKv": true
+      "persistKv": true,
+      "slimPrompt": true
     }
   ]
 }

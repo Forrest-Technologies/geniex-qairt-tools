@@ -13,7 +13,7 @@ The engine is a normal `llama-server`, so anything that speaks the OpenAI chat A
 | `--cache-ram` | 0 | 2048 | See "Side requests" below. |
 | `--temp` | 0 | 0.3 | Default sampling for clients that do not send one. |
 
-Replace `{model}` with the model folder. `{port}` is filled in by the router, which also appends `--api-key` and `--slot-save-path`. `--alias`, `family`, `parameterSize` and `persistKv` are fields of the router these profiles were written for (a small Node process that starts one `llama-server` per selected model, ejects the others, and saves and restores slot 0 around an idle eject); drop or rename them for another router. The `env` block is required: it is what turns the Round 5 engine paths on.
+Replace `{model}` with the model folder. `{port}` is filled in by the router, which also appends `--api-key` and `--slot-save-path`. `--alias`, `family`, `parameterSize`, `persistKv` and `slimPrompt` are fields of the router these profiles were written for (a small Node process that starts one `llama-server` per selected model, ejects the others, saves and restores slot 0 around an idle eject, and trims the client's prompt as described below); drop or rename them for another router. The `env` block is required: it is what turns the Round 5 engine paths on.
 
 ## What an agent session costs
 
@@ -33,7 +33,63 @@ The harness gave up on its first request after about 4.5 minutes and retried by 
 
 OpenCode's second turn included its title request (a different, 450-token prompt) between the two main requests; the 15K-token prompt came back from the RAM prompt cache and only 10 new tokens were read.
 
-So the first message of a session is slow and the rest are usable. Three things have to hold for that to stay true.
+So the first message of a session is slow and the rest are usable. Trimming the prompt makes the first message several times faster, and three settings keep the later ones fast.
+
+## Trimming the client's prompt
+
+Most of what these clients send before the first user message is not about how to use the client. Recorded on 2026-12-27 by putting a logging server in the router's place:
+
+| Client | Request size | What fills it |
+| --- | ---: | --- |
+| OpenCode | 62,747 chars | 54% catalog of installed skills, 22% tool definitions (12 tools), 16% Code Mode and MCP server instructions |
+| Pi | 12,064 chars | 48% catalog of installed skills, 24% tool definitions (4 tools), 11% pointers to Pi's documentation |
+| DeepSeek harness | 46,917 chars | 71% tool definitions (32 tools), 13% system prompt, 12% a user message that carries the catalog of installed skills |
+
+A 1-bit model with a 32K window does not use a skills catalog or a scheduler well, and it pays for every token of them on the first turn. `slim-prompt.cjs` removes them in the router, for the profiles that set `"slimPrompt": true`:
+
+* blocks `<skills>`, `<available_skills>`, `<mcp_instructions>` and `<docs>`, and the `# Code Mode` section, from system messages;
+* a `<system-reminder>` in a user message when it carries a skills catalog;
+* notes that MCP servers write into instruction files between `<!-- name-mcp:start -->` and `<!-- name-mcp:end -->`;
+* tools for orchestration: `workflow`, `plugin_manager`, `schedule_*`, the subagent tools, the goal tools, `read_image`, plus `skill` and `execute` when the text that explains them was removed;
+* single lines of the client's text that tell the model to use a tool it no longer has.
+
+The file, search, shell, web and question tools stay, and so do the client's rules. What the user typed, assistant turns and tool results are never changed. The filter is a pure function of the request, so the prefix the server has cached still matches on the next turn. Text it does not recognise passes through, so a client that changes its prompt format gets a longer prompt and not a broken one. The router logs what it removed for each request.
+
+Measured through the router with the filter on, same one-line questions, three experts:
+
+| Client | Prompt as sent | First turn | Prompt after the filter | First turn |
+| --- | ---: | ---: | ---: | ---: |
+| OpenCode | 15,434 tokens | 556 s | 3,066 tokens | 117 s |
+| Pi | 3,194 tokens | 66 s | 1,263 tokens | 31 s |
+| DeepSeek harness | 10,982 tokens | 370 s | 4,747 tokens | 128 s |
+
+The filtered runs had 22 GB of free RAM, so the engine ran with a 17 GB expert store and read prompts at about 40 tok/s instead of 50; with the full store the gain is larger. The harness no longer needed its automatic retry. Its second turn in the same session read 11 new tokens and took 1 s, which confirms the cached prefix survives the filter.
+
+To change what is removed, give the profile an object in place of `true`: `"slimPrompt": { "keepTools": ["subagent"] }` keeps a tool, and `dropTools`, `blocks` and `sections` replace the default lists at the top of `slim-prompt.cjs`. The router calls it like this, after it has picked the profile and before it forwards the request:
+
+~~~js
+const { slimPrompt } = require('./slim-prompt.cjs');
+
+if (profile.slimPrompt && route === '/v1/chat/completions') {
+  try {
+    const slim = slimPrompt(payload, profile.slimPrompt);
+    if (slim.removed.length) {
+      payload.messages = slim.messages;
+      if (slim.tools?.length) payload.tools = slim.tools;
+      else { delete payload.tools; delete payload.tool_choice; }
+      log(`slim prompt ${slim.before} -> ${slim.after} chars; removed ${slim.removed.join('; ')}`);
+    }
+  } catch (e) {
+    log(`slim prompt failed, request forwarded unchanged: ${e.message}`);
+  }
+}
+~~~
+
+`node --test slim-prompt.test.cjs` runs its tests. The cost is that sessions on this model have no skills, no MCP tools and no subagents.
+
+## Keeping later turns fast
+
+Three things have to hold.
 
 ### 1. Client timeout
 

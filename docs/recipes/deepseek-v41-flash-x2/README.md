@@ -29,7 +29,7 @@ The original goal was 50 tok/s. It is out of reach on this hardware: the dense p
 | `engine/` | `a16-round5.patch` (all engine changes, 13 files), `revision.txt` (the llama.cpp commit), `build.cmd`. |
 | `model/` | Download and conversion scripts. Every download is pinned to a revision and checked against a SHA-256. |
 | `run/` | `run5.py` (chat, server, test), `bench.py` (speed), `ppl.py` (quality), `experts.profile` (which experts to load first), analysis scripts. |
-| `integration/` | Settings for serving it to coding agents (OpenCode, Pi, the DeepSeek harness) through a model router. |
+| `integration/` | Settings for serving it to coding agents (OpenCode, Pi, the DeepSeek harness) through a model router, and `slim-prompt.cjs`, which removes 57% to 80% of their prompt before the model reads it. |
 | `findings/` | What was measured, what worked, what did not, and why 50 tok/s is not reachable. |
 | `history/` | Rounds 1 to 4: earlier launchers, the NPU and GPU experiment, notes. Kept for the record; Round 5 replaces them. |
 
