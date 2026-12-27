@@ -1,0 +1,2128 @@
+diff --git a/ggml/src/ggml-cpu/a16-cache.h b/ggml/src/ggml-cpu/a16-cache.h
+new file mode 100644
+index 0000000..7adac4e
+--- /dev/null
++++ b/ggml/src/ggml-cpu/a16-cache.h
+@@ -0,0 +1,129 @@
++#include <psapi.h>
++#include <wchar.h>
++// Single-model, local A16 build. The cache belongs to the ggml thread pool.
++// A failed or short read falls back to the original mapped weights.
++typedef struct {
++    const char * key;
++    char * data;
++    DWORD delta, size;
++    OVERLAPPED ov;
++    HANDLE file;
++    uint64_t last;
++    int pending;
++} a16_slot;
++typedef struct {
++    void * mapping[5];
++    HANDLE file[5];
++    int nfiles, nslots, limit[3], cursor[3];
++    uint64_t epoch, hits, requests, bytes, failed;
++    a16_slot * active[3][384];
++    const struct ggml_tensor * mats[3];
++    a16_slot slots[6400];
++} a16_cache;
++
++static HANDLE a16_handle(a16_cache *cache, const void *p, uint64_t *offset) {
++    MEMORY_BASIC_INFORMATION info;
++    if (!VirtualQuery(p,&info,sizeof(info)) || info.Type != MEM_MAPPED) return NULL;
++    *offset=(uintptr_t)p-(uintptr_t)info.AllocationBase;
++    for (int i=0;i<cache->nfiles;i++) if (cache->mapping[i]==info.AllocationBase) return cache->file[i];
++    WCHAR path[1024];
++    DWORD n=K32GetMappedFileNameW(GetCurrentProcess(),(void*)p,path,1024);
++    if (!n || n>=1024 || cache->nfiles>=5) return NULL;
++    path[n]=0;
++    WCHAR * local=wcsstr(path,L"\\models\\ds41-a16\\DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-");
++    if (!local) return NULL;
++    WCHAR disk[1028]=L"C:";
++    wcscat(disk,local);
++    HANDLE h=CreateFileW(disk,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
++        FILE_FLAG_NO_BUFFERING|FILE_FLAG_OVERLAPPED,NULL);
++    if (h==INVALID_HANDLE_VALUE) return NULL;
++    cache->mapping[cache->nfiles]=info.AllocationBase;
++    cache->file[cache->nfiles++]=h;
++    return h;
++}
++static void a16_wait(a16_cache *cache, a16_slot *s) {
++    if (s && s->pending) {
++        DWORD got=0;
++        if (!GetOverlappedResult(s->file,&s->ov,&got,TRUE) || got<s->size+s->delta) {
++            s->key=NULL;
++            cache->failed++;
++        }
++        s->pending=0;
++    }
++}
++static void a16_release(a16_cache *cache) {
++    if (!cache) return;
++    for (int j=0;j<cache->nslots;j++) {
++        a16_slot *s=&cache->slots[j];
++        a16_wait(cache,s);
++        if (s->data) VirtualFree(s->data,0,MEM_RELEASE);
++        if (s->ov.hEvent) CloseHandle(s->ov.hEvent);
++    }
++    for (int i=0;i<cache->nfiles;i++) CloseHandle(cache->file[i]);
++    free(cache);
++}
++static a16_slot * a16_request(a16_cache *cache, const char *key, HANDLE h, uint64_t off, DWORD n) {
++    const int cls=n<=1658880?0:n<=2304000?1:2;
++    const int begin=cls==0?0:cache->limit[cls-1], end=cache->limit[cls];
++    const DWORD cap=cls==0?1658880:cls==1?2304000:3409920;
++    if (!h || n>cap) return NULL;
++    cache->requests++;
++    a16_slot *s=NULL;
++    for (int i=begin;i<end;i++) {
++        a16_slot *v=cache->slots+i;
++        if (v->key==key) { cache->hits++;v->last=cache->epoch;return v; }
++        if (v->last!=cache->epoch && (!s || v->last < s->last)) s=v;
++    }
++    if (!s) return NULL;
++    a16_wait(cache,s);
++    if (!s->data) s->data=VirtualAlloc(NULL,(cap+8191u)&~4095u,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
++    if (!s->data) return NULL;
++    HANDLE ev=s->ov.hEvent;
++    if (!ev) ev=CreateEventW(NULL,TRUE,FALSE,NULL);
++    if (!ev) return NULL;
++    memset(&s->ov,0,sizeof(s->ov));s->ov.hEvent=ev;
++    s->key=key;s->file=h;s->last=cache->epoch;s->delta=off&4095u;s->size=n;
++    s->ov.Offset=(DWORD)(off & ~(uint64_t)4095);s->ov.OffsetHigh=(DWORD)(off>>32);
++    DWORD amount=(n+s->delta+4095u)&~4095u;
++    cache->bytes+=amount;
++    s->pending=2;
++    return s;
++}
++static void a16_issue(a16_slot *s) {
++    if (!s || s->pending!=2) return;
++    DWORD amount=(s->size+s->delta+4095u)&~4095u;
++    if (!ReadFile(s->file,s->data,amount,NULL,&s->ov) && GetLastError()!=ERROR_IO_PENDING) {
++        s->key=NULL; s->pending=0; return;
++    }
++    s->pending=1;
++}
++static void a16_begin(a16_cache **storage,const struct ggml_tensor **mats,int nm,const int64_t *counts) {
++    if (!*storage) {
++        *storage=calloc(1,sizeof(a16_cache));
++        if (!*storage) return;
++        int slots=getenv("A16_CACHE_SLOTS")?atoi(getenv("A16_CACHE_SLOTS")):1024;
++        if (slots<384 || slots>1536) slots=1024;
++        (*storage)->nslots=slots;
++        (*storage)->limit[0]=slots*43/100;
++        (*storage)->limit[1]=slots*86/100;
++        (*storage)->limit[2]=slots;
++    }
++    a16_cache *cache=*storage;
++    cache->epoch++;
++    memset(cache->active,0,sizeof(cache->active));
++    memset(cache->mats,0,sizeof(cache->mats));
++    for (int m=0;m<nm;m++) {
++        uint64_t base=0;
++        HANDLE h=a16_handle(cache,mats[m]->data,&base);
++        const size_t stride=mats[m]->nb[2];
++        cache->mats[m]=mats[m];
++        for (int a=0;a<384;a++) if (counts[a]) {
++            cache->active[m][a]=a16_request(cache,(const char*)mats[m]->data+a*stride,h,base+a*stride,(DWORD)stride);
++        }
++    }
++    if (cache->epoch%80==0) {
++        fprintf(stderr,"A16 SSD: groups=%llu hits=%llu requests=%llu MiB=%llu failures=%llu\n",
++            cache->epoch,cache->hits,cache->requests,cache->bytes>>20,cache->failed);
++    }
++}
++
+diff --git a/ggml/src/ggml-cpu/a16-io.h b/ggml/src/ggml-cpu/a16-io.h
+new file mode 100644
+index 0000000..c7a76da
+--- /dev/null
++++ b/ggml/src/ggml-cpu/a16-io.h
+@@ -0,0 +1,65 @@
++typedef struct {
++    WIN32_MEMORY_RANGE_ENTRY page;
++    PTP_WORK work;
++    int pending;
++} a16_request_job;
++typedef struct {
++    a16_request_job jobs[3][6];
++    const struct ggml_tensor * mat[3];
++    int64_t seen[40][384], step[40];
++} a16_io;
++
++static VOID CALLBACK a16_fetch_cb(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP_WORK work) {
++    (void)instance;(void)work;
++    a16_request_job *j=arg;
++    PrefetchVirtualMemory(GetCurrentProcess(),1,&j->page,0);
++}
++static void a16_finish(a16_io *io,const struct ggml_tensor *mat) {
++    if (!io) return;
++    for (int m=0;m<3;m++) if (!mat || mat==io->mat[m]) {
++        for (int j=0;j<6;j++) {
++            a16_request_job *job=&io->jobs[m][j];
++            if(job->pending) WaitForThreadpoolWorkCallbacks(job->work,FALSE);
++            job->pending=0;
++        }
++    }
++}
++static void a16_schedule(a16_io *io, const struct ggml_cgraph *graph, int pos, const struct ggml_tensor *node) {
++    if (!io || node->ne[0]!=384 || ggml_nrows(node)!=1) return;
++    int layer=-1;
++    if (sscanf(node->name,"ffn_moe_argsort-%d",&layer)!=1 || layer<0 || layer>=40) return;
++    a16_finish(io,NULL);
++    int nm=0,n=0;
++    for(int k=pos+1;k<graph->n_nodes && k<pos+128 && nm<3;k++) {
++        const struct ggml_tensor *op=graph->nodes[k];
++        if(op->op!=GGML_OP_MUL_MAT_ID || op->src[0]->ne[2]!=384 || op->src[2]->src[0]!=node) continue;
++        n=(int)op->src[2]->ne[0];
++        io->mat[nm++]=op->src[0];
++    }
++    if(nm!=3 || n>6 || n<1) return;
++    const int64_t t=++io->step[layer];
++    if (layer==0 && t==2 && getenv("A16_TRACE")) fprintf(stderr,"A16 overlap active for %d experts\n",n);
++    for (int j=0;j<n;j++) {
++        const int a=((int32_t *)node->data)[j];
++        if (a<0 || a>=384) continue;
++        const int64_t last=io->seen[layer][a];
++        io->seen[layer][a]=t;
++        if (last && t-last<=24) continue;
++        for (int m=0;m<nm;m++) {
++            a16_request_job *job=&io->jobs[m][j];
++            const struct ggml_tensor *w=io->mat[m];
++            if (!job->work) job->work=CreateThreadpoolWork(a16_fetch_cb,job,NULL);
++            if (!job->work || !w->data) continue;
++            job->page.VirtualAddress=(char*)w->data+a*w->nb[2];
++            job->page.NumberOfBytes=w->nb[2];
++            job->pending=1;
++            SubmitThreadpoolWork(job->work);
++        }
++    }
++}
++static void a16_drop_io(a16_io *io) {
++    if (!io) return;
++    a16_finish(io,NULL);
++    for(int m=0;m<3;m++) for(int j=0;j<6;j++) if(io->jobs[m][j].work) CloseThreadpoolWork(io->jobs[m][j].work);
++    free(io);
++}
+diff --git a/ggml/src/ggml-cpu/a16-xstore.h b/ggml/src/ggml-cpu/a16-xstore.h
+new file mode 100644
+index 0000000..d0be5ca
+--- /dev/null
++++ b/ggml/src/ggml-cpu/a16-xstore.h
+@@ -0,0 +1,616 @@
++// A16 resident expert store (round 5).
++//
++// The routed experts live in mmap'd GGUF shards that are about twice the size of RAM. Reading them
++// through the mapping costs soft page faults (and real reads) every token, which is what bounded
++// the expert kernels in earlier rounds. This store pins a fixed budget of experts in RAM
++// (VirtualLock on the mapped view, zero copy) and tells the router which experts are resident, so
++// the decode path never faults and never waits for the disk:
++//
++//   * at the first decode graph every layer is registered and the store is filled, synchronously,
++//     with the experts a usage profile says are preferred most per byte;
++//   * the router (ops.cpp) picks among resident experts; an expert it would have preferred is
++//     counted, and once it was wanted often enough it replaces the least recently used resident
++//     expert in the background, one load at a time;
++//   * only when no resident candidate exists (no profile, tiny budget) does a token wait for a load.
++//
++// Single model, single process. All state is global to ggml-cpu.dll.
++#pragma once
++#include <windows.h>
++#include <psapi.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#define A16X_L 40
++#define A16X_E 384
++#define A16X_Q 16384
++#define A16X_FORCED 0x80000000u
++#define A16X_SPEC   0x40000000u
++#define A16X_NX     5120
++#define A16X_LQ     64
++enum { A16X_ABSENT = 0, A16X_LOADING = 1, A16X_READY = 2 };
++
++typedef struct {
++    volatile LONG   state[A16X_L][A16X_E];
++    volatile LONG   last[A16X_L][A16X_E];
++    LONG            pref[A16X_L][A16X_E];   // how often the router truly preferred this expert (profile)
++    LONG            want[A16X_L][A16X_E];   // recent preferences that were not resident
++    volatile LONG   spec[A16X_L][A16X_E];   // tick of a look-ahead load that was not used yet, else 0
++    const ggml_bf16_t * gate_w[A16X_L];     // router weights [n_embd, 384], for the look-ahead
++    int             gate_n;
++    const char *    base[A16X_L][3];
++    size_t          stride[A16X_L][3];
++    volatile LONG   registered[A16X_L];
++    volatile LONG64 used, budget;
++    volatile LONG   tick, inflight, pending;
++    volatile LONG64 n_hit, n_sub, n_stall, n_load, n_evict, n_lockfail, n_skip, stall_us, load_us;
++    volatile LONG64 n_spec, n_spec_used, n_spec_drop, look_us, n_look;
++    int             look_d[2], look_k[2];
++    HANDLE          look_thread;
++    CONDITION_VARIABLE cv_look;
++    CRITICAL_SECTION cs_look;
++    unsigned        lh, lt;
++    volatile LONG   cur_seq;
++    struct { int layer; LONG seq; float x[A16X_NX]; } * look_q;
++    CRITICAL_SECTION cs, cs_q;              // cs: residency state and accounting; cs_q: the job queue only
++    CONDITION_VARIABLE cv_work, cv_done;
++    uint32_t        q[A16X_Q];
++    unsigned        qh, qt;
++    HANDLE          threads[8];
++    int             nthreads, stop, lock, verbose, prepared, n_used;
++    int             want_thr, min_age, max_inflight, save, rate;
++    volatile LONG   tick_loads;
++    int64_t         prof[2][4], prof_n[2], prof_type[2][3]; // thread 0 view of the expert kernels: single / batch
++    int64_t         thr_us[2][32], thr_wall[2][32];
++    char            profile[512];
++    const void *    other_base[8];          // large file views without experts (the Engram table)
++    SIZE_T          other_size[8];
++    int             n_other;
++    SIZE_T          trim_at;                // working set size at which those views are dropped from it
++    volatile LONG64 n_trim, trim_us;
++} a16x_t;
++
++static a16x_t * a16x_g = NULL;
++static volatile LONG a16x_init_state = 0; // 0 unknown, 1 disabled, 2 enabled
++
++static inline int64_t a16x_now_us(void) {
++    static LARGE_INTEGER f;
++    LARGE_INTEGER t;
++    if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&t);
++    return (int64_t) (t.QuadPart * 1000000 / f.QuadPart);
++}
++
++static size_t a16x_bytes(const a16x_t * x, int layer) {
++    return x->stride[layer][0] + x->stride[layer][1] + x->stride[layer][2];
++}
++
++// interior pages only: the partial pages at the ends are shared with the neighbouring experts
++static int a16x_span(const a16x_t * x, int layer, int e, int m, char ** p, size_t * n) {
++    const uintptr_t a = (uintptr_t) x->base[layer][m] + (uintptr_t) e * x->stride[layer][m];
++    const uintptr_t b = a + x->stride[layer][m];
++    const uintptr_t lo = (a + 4095) & ~(uintptr_t) 4095, hi = b & ~(uintptr_t) 4095;
++    if (hi <= lo) return 0;
++    *p = (char *) lo;
++    *n = hi - lo;
++    return 1;
++}
++
++// caller holds cs. Frees room for `need` bytes by dropping the least recently used experts that
++// were not used for `min_age` graphs. Returns 0 when that is not possible.
++static int a16x_evict_for(a16x_t * x, size_t need, LONG min_age) {
++    while (x->used + (LONG64) need > x->budget) {
++        const LONG now = x->tick;
++        int bl = -1, be = -1;
++        LONG oldest = 0x7fffffff;
++        // look-ahead loads that were not used within a few tokens go first, then least recently used
++        for (int l = 0; l < A16X_L; l++) for (int e = 0; e < A16X_E; e++) {
++            const LONG sp = x->spec[l][e];
++            if (!sp || x->state[l][e] != A16X_READY || now - sp < 3) continue;
++            if (sp < oldest) { oldest = sp; bl = l; be = e; }
++        }
++        if (bl < 0) for (int l = 0; l < A16X_L; l++) for (int e = 0; e < A16X_E; e++) {
++            if (x->state[l][e] != A16X_READY || x->spec[l][e]) continue;
++            const LONG t = x->last[l][e];
++            if (now - t < min_age) continue;
++            if (t < oldest) { oldest = t; bl = l; be = e; }
++        }
++        if (bl < 0) return 0;
++        x->state[bl][be] = A16X_ABSENT;
++        x->spec[bl][be] = 0;
++        for (int m = 0; m < 3; m++) {
++            char * p; size_t n;
++            if (a16x_span(x, bl, be, m, &p, &n)) VirtualUnlock(p, n); // also drops unpinned pages from the working set
++        }
++        x->used -= (LONG64) a16x_bytes(x, bl);
++        x->n_evict++;
++    }
++    return 1;
++}
++
++static DWORD WINAPI a16x_loader(LPVOID arg) {
++    a16x_t * x = (a16x_t *) arg;
++    for (;;) {
++        EnterCriticalSection(&x->cs_q);
++        while (x->qh == x->qt && !x->stop) SleepConditionVariableCS(&x->cv_work, &x->cs_q, INFINITE);
++        if (x->stop) { LeaveCriticalSection(&x->cs_q); return 0; }
++        const uint32_t job = x->q[x->qh++ % A16X_Q];
++        LeaveCriticalSection(&x->cs_q);
++        EnterCriticalSection(&x->cs);
++        const int forced = (job & A16X_FORCED) != 0, spec = (job & A16X_SPEC) != 0;
++        const int layer = (int) ((job & 0x3fffffffu) >> 16), e = (int) (job & 0xffff);
++        const size_t need = a16x_bytes(x, layer);
++        if (!a16x_evict_for(x, need, forced ? 2 : x->min_age) && !forced) {
++            x->state[layer][e] = A16X_ABSENT;
++            x->want[layer][e] = 0;
++            x->n_skip++;
++            InterlockedDecrement(&x->inflight);
++            InterlockedDecrement(&x->pending);
++            LeaveCriticalSection(&x->cs);
++            WakeAllConditionVariable(&x->cv_done);
++            continue;
++        }
++        x->used += (LONG64) need;
++        LeaveCriticalSection(&x->cs);
++
++        const int64_t t0 = a16x_now_us();
++        WIN32_MEMORY_RANGE_ENTRY r[3];
++        for (int m = 0; m < 3; m++) {
++            r[m].VirtualAddress = (PVOID) (x->base[layer][m] + (size_t) e * x->stride[layer][m]);
++            r[m].NumberOfBytes  = x->stride[layer][m];
++        }
++        PrefetchVirtualMemory(GetCurrentProcess(), 3, r, 0);
++        int failed = 0;
++        for (int m = 0; m < 3 && !failed; m++) {
++            char * p; size_t n;
++            if (!a16x_span(x, layer, e, m, &p, &n)) continue;
++            if (x->lock && !VirtualLock(p, n)) {
++                // Windows will not pin more than the free RAM allows: this is the real budget
++                const DWORD err = GetLastError();
++                if (InterlockedIncrement64(&x->n_lockfail) == 1) {
++                    MEMORYSTATUSEX ms;
++                    ms.dwLength = sizeof(ms);
++                    GlobalMemoryStatusEx(&ms);
++                    SIZE_T wmin = 0, wmax = 0; DWORD wfl = 0;
++                    GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &wfl);
++                    fprintf(stderr, "A16X lock refused (error %lu) at %lld MiB: shrinking the budget. RAM avail %llu MiB, commit avail %llu of %llu MiB, ws min %llu MiB, range %p+%zu\n",
++                        err, (long long) (x->used >> 20), ms.ullAvailPhys >> 20, ms.ullAvailPageFile >> 20, ms.ullTotalPageFile >> 20, (unsigned long long) (wmin >> 20), (void *) p, n);
++                }
++                failed = 1;
++                for (int k = 0; k < m; k++) if (a16x_span(x, layer, e, k, &p, &n)) VirtualUnlock(p, n);
++            } else if (!x->lock) {
++                volatile char sink = 0;
++                for (size_t i = 0; i < n; i += 4096) sink += p[i];
++                (void) sink;
++            }
++        }
++        if (failed && forced) {
++            // a token is waiting for this expert: serve it unpinned
++            for (int m = 0; m < 3; m++) {
++                char * p; size_t n;
++                if (!a16x_span(x, layer, e, m, &p, &n)) continue;
++                volatile char sink = 0;
++                for (size_t i = 0; i < n; i += 4096) sink += p[i];
++                (void) sink;
++            }
++        }
++        InterlockedAdd64(&x->load_us, a16x_now_us() - t0);
++        InterlockedIncrement64(&x->n_load);
++
++        EnterCriticalSection(&x->cs);
++        if (failed) {
++            const LONG64 cap = x->used - (LONG64) (forced ? 8 : 1) * (LONG64) need;
++            if (cap < x->budget) x->budget = cap > 0 ? cap : 0;
++            if (!forced) {
++                x->used -= (LONG64) need;
++                x->state[layer][e] = A16X_ABSENT;
++                x->want[layer][e] = 0;
++                InterlockedDecrement(&x->inflight);
++                InterlockedDecrement(&x->pending);
++                LeaveCriticalSection(&x->cs);
++                WakeAllConditionVariable(&x->cv_done);
++                continue;
++            }
++        }
++        x->last[layer][e] = x->tick;
++        x->want[layer][e] = 0;
++        x->spec[layer][e] = spec ? x->tick : 0;
++        x->state[layer][e] = A16X_READY;
++        if (!forced) InterlockedDecrement(&x->inflight);
++        InterlockedDecrement(&x->pending);
++        LeaveCriticalSection(&x->cs);
++        WakeAllConditionVariable(&x->cv_done);
++    }
++}
++
++static void a16x_quota(size_t want, int hard) {
++    HANDLE tok;
++    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
++        TOKEN_PRIVILEGES tp;
++        tp.PrivilegeCount = 1;
++        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
++        if (LookupPrivilegeValueA(NULL, "SeIncreaseWorkingSetPrivilege", &tp.Privileges[0].Luid)) {
++            AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
++        }
++        CloseHandle(tok);
++    }
++    if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), want, want + ((SIZE_T) 64 << 30),
++            (hard ? QUOTA_LIMITS_HARDWS_MIN_ENABLE : QUOTA_LIMITS_HARDWS_MIN_DISABLE) | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
++        fprintf(stderr, "A16X working set quota request failed, error %lu\n", GetLastError());
++    }
++}
++
++static int a16x_env_int(const char * name, int def) {
++    const char * v = getenv(name);
++    return v ? atoi(v) : def;
++}
++
++static a16x_t * a16x_get(void) {
++    const LONG s = a16x_init_state;
++    if (s == 2) return a16x_g;
++    if (s == 1) return NULL;
++    static volatile LONG once = 0;
++    if (InterlockedCompareExchange(&once, 1, 0) != 0) {
++        while (a16x_init_state == 0) YieldProcessor();
++        return a16x_init_state == 2 ? a16x_g : NULL;
++    }
++    const char * cfg = getenv("A16_XSTORE");
++    const long long mb = cfg ? atoll(cfg) : 0;
++    if (mb < 256) { a16x_init_state = 1; return NULL; }
++    a16x_t * x = (a16x_t *) calloc(1, sizeof(a16x_t));
++    if (!x) { a16x_init_state = 1; return NULL; }
++    x->budget = (LONG64) mb << 20;
++    x->lock = getenv("A16_XLOCK") ? 1 : 0; // VirtualLock charges system commit for every pinned page on this Windows; default is touch + working set minimum
++    x->verbose = getenv("A16_TRACE") || getenv("A16_XVERBOSE") ? 1 : 0;
++    x->tick = 2;
++    x->want_thr     = a16x_env_int("A16_XWANT", 1);    // 0 disables background replacement
++    x->min_age      = a16x_env_int("A16_XAGE", 8);
++    x->max_inflight = a16x_env_int("A16_XINFLIGHT", 16);
++    x->look_d[0]    = a16x_env_int("A16_XLOOK_D", 3);  // 0 disables the look-ahead
++    x->look_k[0]    = a16x_env_int("A16_XLOOK_K", 3);
++    x->look_d[1]    = a16x_env_int("A16_XLOOK_D2", 0);
++    x->look_k[1]    = a16x_env_int("A16_XLOOK_K2", 4);
++    x->save         = a16x_env_int("A16_XSAVE", 0);
++    InitializeCriticalSection(&x->cs);
++    InitializeCriticalSection(&x->cs_q);
++    InitializeConditionVariable(&x->cv_work);
++    InitializeConditionVariable(&x->cv_done);
++    x->nthreads = a16x_env_int("A16_XLOADERS", 8);
++    if (x->nthreads < 1) x->nthreads = 1;
++    if (x->nthreads > 8) x->nthreads = 8;
++    // loaders stay off the cores the decode threads are pinned to (the six non-prime cores by default)
++    const char * lmask = getenv("A16_XMASK");
++    const DWORD_PTR lm = lmask ? (DWORD_PTR) strtoull(lmask, NULL, 0) : 0x3f;
++    for (int i = 0; i < x->nthreads; i++) {
++        x->threads[i] = CreateThread(NULL, 0, a16x_loader, x, 0, NULL);
++        if (x->threads[i] && lm) SetThreadAffinityMask(x->threads[i], lm);
++    }
++    // Background loads allowed per token. 12 looked safer for the disk but cost quality (perplexity 8.27
++    // against 6.96 with three experts) and made no speed difference; A16_XINFLIGHT still bounds concurrency.
++    x->rate = a16x_env_int("A16_XRATE", 1000);
++    const char * prof = getenv("A16_XPROFILE");
++    if (prof && strlen(prof) < sizeof(x->profile)) strcpy(x->profile, prof);
++    a16x_g = x;
++    a16x_init_state = 2;
++    fprintf(stderr, "A16X resident expert store: budget %lld MiB, %d loaders, lock=%d, want=%d, age=%d\n", mb, x->nthreads, x->lock, x->want_thr, x->min_age);
++    return x;
++}
++
++static void a16x_request(a16x_t * x, int layer, int e, unsigned forced) {
++    if (!x->registered[layer] || e < 0 || e >= A16X_E) return;
++    if (InterlockedCompareExchange(&x->state[layer][e], A16X_LOADING, A16X_ABSENT) != A16X_ABSENT) return;
++    if (forced != 1) InterlockedIncrement(&x->inflight);
++    InterlockedIncrement(&x->pending);
++    EnterCriticalSection(&x->cs_q);
++    x->q[x->qt++ % A16X_Q] = ((uint32_t) layer << 16) | (uint32_t) e | (forced == 1 ? A16X_FORCED : forced);
++    LeaveCriticalSection(&x->cs_q);
++    WakeConditionVariable(&x->cv_work);
++}
++
++// decode path: make sure a selected expert is resident. Returns immediately for resident ones.
++static void a16x_wait(a16x_t * x, int layer, int e) {
++    if (!x->registered[layer] || e < 0 || e >= A16X_E) return;
++    x->last[layer][e] = x->tick;
++    if (x->spec[layer][e]) { x->spec[layer][e] = 0; x->n_spec_used++; }
++    if (x->state[layer][e] == A16X_READY) return;
++    const int64_t t0 = a16x_now_us();
++    EnterCriticalSection(&x->cs);
++    for (;;) {
++        const LONG s = x->state[layer][e];
++        if (s == A16X_READY) break;
++        if (s == A16X_ABSENT) {
++            LeaveCriticalSection(&x->cs);
++            a16x_request(x, layer, e, 1);
++            EnterCriticalSection(&x->cs);
++            continue;
++        }
++        SleepConditionVariableCS(&x->cv_done, &x->cs, 50);
++    }
++    x->last[layer][e] = x->tick;
++    LeaveCriticalSection(&x->cs);
++    InterlockedAdd64(&x->stall_us, a16x_now_us() - t0);
++}
++
++static void a16x_save_profile(a16x_t * x) {
++    if (!x->profile[0] || !x->save) return;
++    char tmp[600];
++    snprintf(tmp, sizeof(tmp), "%s.tmp", x->profile);
++    FILE * f = fopen(tmp, "wb");
++    if (!f) return;
++    const size_t ok = fwrite(x->pref, sizeof(x->pref), 1, f);
++    fclose(f);
++    if (ok == 1) MoveFileExA(tmp, x->profile, MOVEFILE_REPLACE_EXISTING);
++}
++
++// warm start: load the experts the profile prefers most per byte until the budget is full, and wait
++static void a16x_warm(a16x_t * x) {
++    if (!x->profile[0]) return;
++    FILE * f = fopen(x->profile, "rb");
++    if (!f) { fprintf(stderr, "A16X no profile at %s, starting cold\n", x->profile); return; }
++    static LONG prev[A16X_L][A16X_E];
++    const size_t got = fread(prev, sizeof(prev), 1, f);
++    fclose(f);
++    if (got != 1) return;
++    const int64_t t0 = a16x_now_us();
++    for (int l = 0; l < A16X_L; l++) for (int e = 0; e < A16X_E; e++) x->pref[l][e] = prev[l][e];
++    LONG64 planned = x->used;
++    int queued = 0;
++    for (;;) {
++        int bl = -1, be = -1; double best = 0;
++        for (int l = 0; l < A16X_L; l++) {
++            if (!x->registered[l]) continue;
++            const double per = 1.0 / (double) a16x_bytes(x, l);
++            for (int e = 0; e < A16X_E; e++) if (prev[l][e] > 0 && prev[l][e] * per > best) { best = prev[l][e] * per; bl = l; be = e; }
++        }
++        if (bl < 0) break;
++        prev[bl][be] = 0;
++        if (x->state[bl][be] != A16X_ABSENT) continue;
++        if (planned + (LONG64) a16x_bytes(x, bl) > x->budget || queued >= A16X_Q - 64) break;
++        planned += (LONG64) a16x_bytes(x, bl);
++        a16x_request(x, bl, be, 1);
++        queued++;
++    }
++    EnterCriticalSection(&x->cs);
++    while (x->pending > 0) SleepConditionVariableCS(&x->cv_done, &x->cs, 100);
++    LeaveCriticalSection(&x->cs);
++    fprintf(stderr, "A16X warm start: %d experts, %lld MiB, %.1f s, from %s\n", queued, (long long) (x->used >> 20), (a16x_now_us() - t0) / 1e6, x->profile);
++}
++
++static void a16x_report(a16x_t * x) {
++    int ready = 0;
++    for (int l = 0; l < A16X_L; l++) for (int e = 0; e < A16X_E; e++) ready += x->state[l][e] == A16X_READY;
++    fprintf(stderr, "A16X tick=%ld ready=%d used=%lld MiB hit=%lld sub=%lld stall=%lld stall_ms=%lld loads=%lld load_ms=%lld evict=%lld skip=%lld spec=%lld spec_used=%lld spec_drop=%lld look=%lld look_ms=%lld\n",
++        x->tick, ready, (long long) (x->used >> 20), (long long) x->n_hit, (long long) x->n_sub, (long long) x->n_stall,
++        (long long) (x->stall_us / 1000), (long long) x->n_load, (long long) (x->load_us / 1000), (long long) x->n_evict, (long long) x->n_skip,
++        (long long) x->n_spec, (long long) x->n_spec_used, (long long) x->n_spec_drop, (long long) x->n_look, (long long) (x->look_us / 1000));
++    if (x->n_trim) fprintf(stderr, "A16X lookup views dropped from the working set %lld times, %lld ms\n", (long long) x->n_trim, (long long) (x->trim_us / 1000));
++    for (int b = 0; b < 2; b++) if (x->prof_n[b]) {
++        fprintf(stderr, "A16X threads %s wall-from-entry ms:", b ? "batch" : "single");
++        for (int i = 0; i < 16; i++) if (x->thr_wall[b][i]) fprintf(stderr, " %lld", (long long) (x->thr_wall[b][i] / 1000));
++        fprintf(stderr, "\n");
++    }
++    for (int b = 0; b < 2; b++) if (x->prof_n[b]) fprintf(stderr, "A16X kernels %s: %lld slot-matrices, per slot-matrix us: wait %.1f barrier %.1f dot %.1f scale %.1f | dot ms by type q1_0 %lld iq1_s %lld other %lld\n",
++        b ? "batch" : "single", (long long) x->prof_n[b], (double) x->prof[b][0] / x->prof_n[b], (double) x->prof[b][1] / x->prof_n[b], (double) x->prof[b][2] / x->prof_n[b],
++        (double) x->prof[b][3] / x->prof_n[b], (long long) (x->prof_type[b][0] / 1000), (long long) (x->prof_type[b][1] / 1000), (long long) (x->prof_type[b][2] / 1000));
++}
++
++// thread 0, start of the first decode graph: register the expert tensors of every layer, then fill
++static void a16x_prepare(a16x_t * x, const struct ggml_cgraph * graph) {
++    if (x->prepared) return;
++    x->prepared = 1;
++    int found = 0;
++    for (int pos = 0; pos < graph->n_nodes; pos++) {
++        const struct ggml_tensor * node = graph->nodes[pos];
++        int layer = -1;
++        if (node->op != GGML_OP_ARGSORT || node->ne[0] != A16X_E) continue;
++        if (sscanf(node->name, "ffn_moe_argsort-%d", &layer) != 1 || layer < 0 || layer >= A16X_L || x->registered[layer]) continue;
++        const struct ggml_tensor * mats[3];
++        int nm = 0, n = 0;
++        for (int k = pos + 1; k < graph->n_nodes && k < pos + 200 && nm < 3; k++) {
++            const struct ggml_tensor * op = graph->nodes[k];
++            if (op->op != GGML_OP_MUL_MAT_ID || op->src[0]->ne[2] != A16X_E || op->src[2]->src[0] != node) continue;
++            mats[nm++] = op->src[0];
++            n = (int) op->src[2]->ne[0];
++        }
++        if (nm != 3 || n < 1 || n > 8) continue;
++        for (int m = 0; m < 3; m++) {
++            x->base[layer][m]   = (const char *) mats[m]->data;
++            x->stride[layer][m] = mats[m]->nb[2];
++        }
++        const struct ggml_tensor * g = node->src[0];
++        for (int d = 0; d < 10 && g && !(g->op == GGML_OP_MUL_MAT && strstr(g->src[0]->name, "ffn_gate_inp")); d++) g = g->src[0];
++        if (g && g->op == GGML_OP_MUL_MAT && g->src[0]->type == GGML_TYPE_BF16 && g->src[0]->ne[1] == A16X_E && g->src[0]->ne[0] == A16X_NX) {
++            x->gate_w[layer] = (const ggml_bf16_t *) g->src[0]->data;
++            x->gate_n = (int) g->src[0]->ne[0];
++        }
++        x->n_used = n;
++        x->registered[layer] = 1;
++        found++;
++    }
++    // Drop what loading left in the working set of the model files (the dense tensors were repacked
++    // into private memory, their source pages are dead weight), then size the budget to the RAM
++    // that is actually free now, minus a reserve for the Engram rows and the rest of the system.
++    const void * views[16];
++    int nviews = 0;
++    for (int l = 0; l < A16X_L; l++) for (int m = 0; m < 3 && x->registered[l]; m++) {
++        MEMORY_BASIC_INFORMATION mi;
++        if (!VirtualQuery(x->base[l][m], &mi, sizeof(mi))) continue;
++        int seen = 0;
++        for (int v = 0; v < nviews; v++) seen |= views[v] == mi.AllocationBase;
++        if (seen || nviews >= 16) continue;
++        views[nviews++] = mi.AllocationBase;
++        MEMORY_BASIC_INFORMATION whole;
++        if (VirtualQuery(mi.AllocationBase, &whole, sizeof(whole))) VirtualUnlock(whole.BaseAddress, whole.RegionSize);
++    }
++    MEMORYSTATUSEX ms;
++    ms.dwLength = sizeof(ms);
++    GlobalMemoryStatusEx(&ms);
++    const LONG64 reserve = (LONG64) a16x_env_int("A16_XRESERVE", 5000) << 20;
++    const LONG64 cap = (LONG64) ms.ullAvailPhys - reserve;
++    fprintf(stderr, "A16X registered %d layers, %d experts per token, %d file views, %lld MiB RAM available, budget %lld MiB",
++        found, x->n_used, nviews, (long long) (ms.ullAvailPhys >> 20), (long long) (x->budget >> 20));
++    if (cap < x->budget) x->budget = cap > ((LONG64) 512 << 20) ? cap : ((LONG64) 512 << 20);
++    fprintf(stderr, " -> %lld MiB\n", (long long) (x->budget >> 20));
++    // keep the experts, and what is resident already (the repacked dense weights), in the working set
++    PROCESS_MEMORY_COUNTERS pc;
++    pc.cb = sizeof(pc);
++    const SIZE_T ws_now = K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof(pc)) ? pc.WorkingSetSize : ((SIZE_T) 5 << 30);
++    const SIZE_T floor0 = (size_t) x->budget + ws_now + ((size_t) 2 << 30);
++    a16x_quota(floor0, !getenv("A16_XSOFT"));
++    // The other large file views of this process (the Engram table, shards without experts) are read
++    // a few rows per token. Those pages are never needed twice in a row, but they stay in the working
++    // set and would push it over the floor; a16x_tick drops them whenever it gets close.
++    {
++        SYSTEM_INFO si;
++        GetSystemInfo(&si);
++        const char * p = (const char *) si.lpMinimumApplicationAddress;
++        MEMORY_BASIC_INFORMATION mi;
++        while (p < (const char *) si.lpMaximumApplicationAddress && VirtualQuery(p, &mi, sizeof(mi)) == sizeof(mi)) {
++            if (mi.State == MEM_COMMIT && mi.Type == MEM_MAPPED && mi.RegionSize >= ((SIZE_T) 1 << 30) && x->n_other < 8) {
++                int seen = 0;
++                for (int v = 0; v < nviews; v++) seen |= views[v] == mi.AllocationBase;
++                if (!seen) {
++                    x->other_base[x->n_other] = mi.BaseAddress;
++                    x->other_size[x->n_other++] = mi.RegionSize;
++                    fprintf(stderr, "A16X lookup view %p, %llu MiB\n", mi.BaseAddress, (unsigned long long) (mi.RegionSize >> 20));
++                }
++            }
++            p = (const char *) mi.BaseAddress + mi.RegionSize;
++        }
++    }
++    x->trim_at = floor0 - ((SIZE_T) 512 << 20);
++    a16x_warm(x);
++}
++
++static void a16x_tick(a16x_t * x, const struct ggml_cgraph * graph) {
++    a16x_prepare(x, graph);
++    const LONG t = InterlockedIncrement(&x->tick);
++    x->tick_loads = 0;
++    if (t % 2 == 0) {
++        // Keep everything this process needs under the working set floor. Above the floor Windows
++        // trims idle pages (most resident experts are idle at any moment) and every later use of
++        // them is a soft fault. The floor used to follow the working set wherever it went; with a
++        // long prompt that pinned lookup-table pages too and starved the whole machine. Now the
++        // lookup views are dropped first, and the floor only follows what is left (context growth,
++        // a draft model) while Windows still has RAM to spare.
++        PROCESS_MEMORY_COUNTERS pc;
++        pc.cb = sizeof(pc);
++        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof(pc)) && pc.WorkingSetSize > x->trim_at) {
++            const int64_t t0 = a16x_now_us();
++            const SIZE_T before = pc.WorkingSetSize;
++            for (int i = 0; i < x->n_other; i++) VirtualUnlock((PVOID) x->other_base[i], x->other_size[i]);
++            K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof(pc));
++            x->n_trim++;
++            x->trim_us += a16x_now_us() - t0;
++            MEMORYSTATUSEX ms;
++            ms.dwLength = sizeof(ms);
++            GlobalMemoryStatusEx(&ms);
++            SIZE_T wmin = 0, wmax = 0; DWORD wfl = 0;
++            GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &wfl);
++            if (pc.WorkingSetSize + ((SIZE_T) 1 << 30) > wmin && ms.ullAvailPhys > ((DWORDLONG) 4 << 30)) {
++                wmin = pc.WorkingSetSize + ((SIZE_T) 2 << 30);
++                a16x_quota(wmin, !getenv("A16_XSOFT"));
++            }
++            // never below what is in use now, or every tick would trim
++            x->trim_at = wmin > pc.WorkingSetSize + ((SIZE_T) 1 << 30) ? wmin - ((SIZE_T) 512 << 20) : pc.WorkingSetSize + ((SIZE_T) 512 << 20);
++            if (x->verbose) fprintf(stderr, "A16X trim %lld: working set %llu -> %llu MiB in %.1f ms, floor %llu MiB, RAM available %llu MiB\n",
++                (long long) x->n_trim, (unsigned long long) (before >> 20), (unsigned long long) (pc.WorkingSetSize >> 20), (a16x_now_us() - t0) / 1e3,
++                (unsigned long long) (wmin >> 20), (unsigned long long) (ms.ullAvailPhys >> 20));
++        }
++    }
++    if (x->verbose && t % 64 == 0) a16x_report(x);
++    if (t % 64 == 0) a16x_save_profile(x);
++    if (t % 256 == 0) for (int l = 0; l < A16X_L; l++) for (int e = 0; e < A16X_E; e++) x->want[l][e] >>= 1;
++}
++
++// ---- look-ahead ----
++// The router input of layer l, pushed through the router weights of layer l+d, predicts which
++// experts layer l+d will pick (top 8 holds the true picks about 86% of the time at d=3). A helper
++// thread does that product while the decode threads work on the layers in between, and starts
++// loading the predicted experts that are not resident.
++static DWORD WINAPI a16x_look_thread(LPVOID arg) {
++    a16x_t * x = (a16x_t *) arg;
++    static ggml_bf16_t xb[A16X_NX];
++    static float sc[A16X_E];
++    for (;;) {
++        EnterCriticalSection(&x->cs_look);
++        while (x->lh == x->lt && !x->stop) SleepConditionVariableCS(&x->cv_look, &x->cs_look, INFINITE);
++        if (x->stop) { LeaveCriticalSection(&x->cs_look); return 0; }
++        const unsigned slot = x->lh++ % A16X_LQ;
++        LeaveCriticalSection(&x->cs_look);
++        const int64_t t0 = a16x_now_us();
++        const int layer = x->look_q[slot].layer, n = x->gate_n;
++        ggml_fp32_to_bf16_row(x->look_q[slot].x, xb, n);
++        for (int s = 0; s < 2; s++) {
++            const int tl = layer + x->look_d[s], k = x->look_k[s];
++            if (x->look_d[s] <= 0 || k <= 0 || tl >= A16X_L || !x->gate_w[tl] || !x->registered[tl]) continue;
++            if (x->look_q[slot].seq + x->look_d[s] <= x->cur_seq) { x->n_spec_drop++; continue; } // the decode is already there
++            for (int e = 0; e < A16X_E; e++) ggml_vec_dot_bf16(n, sc + e, 0, (ggml_bf16_t *) (x->gate_w[tl] + (size_t) e * n), 0, xb, 0, 1);
++            for (int j = 0; j < k && j < 32; j++) {
++                int b = 0;
++                for (int e = 1; e < A16X_E; e++) if (sc[e] > sc[b]) b = e;
++                sc[b] = -1e30f;
++                if (x->state[tl][b] != A16X_ABSENT) continue;
++                if (x->inflight >= x->max_inflight) { x->n_spec_drop++; continue; }
++                x->n_spec++;
++                a16x_request(x, tl, b, A16X_SPEC);
++            }
++        }
++        InterlockedAdd64(&x->look_us, a16x_now_us() - t0);
++        x->n_look++;
++    }
++}
++
++// thread 0, from the router: hand this layer's router input to the look-ahead thread
++void a16x_look(int layer, const float * xin, int n) {
++    a16x_t * x = a16x_get();
++    if (!x || !x->look_d[0] || !x->prepared || n != x->gate_n || n != A16X_NX || layer < 0 || layer >= A16X_L) return;
++    if (!x->look_thread) {
++        x->look_q = calloc(A16X_LQ, sizeof(*x->look_q));
++        if (!x->look_q) { x->look_d[0] = 0; return; }
++        InitializeConditionVariable(&x->cv_look);
++        InitializeCriticalSection(&x->cs_look);
++        x->look_thread = CreateThread(NULL, 0, a16x_look_thread, x, 0, NULL);
++        const char * mask = getenv("A16_XMASK");
++        SetThreadAffinityMask(x->look_thread, mask ? (DWORD_PTR) strtoull(mask, NULL, 0) : 0x3f);
++    }
++    x->cur_seq = x->tick * 64 + layer;
++    EnterCriticalSection(&x->cs_look);
++    if (x->lt - x->lh >= A16X_LQ - 1) { LeaveCriticalSection(&x->cs_look); x->n_spec_drop++; return; }
++    const unsigned slot = x->lt % A16X_LQ;
++    x->look_q[slot].layer = layer;
++    x->look_q[slot].seq = x->cur_seq;
++    memcpy(x->look_q[slot].x, xin, (size_t) n * sizeof(float));
++    x->lt++;
++    LeaveCriticalSection(&x->cs_look);
++    WakeConditionVariable(&x->cv_look);
++}
++
++// ---- interface for the router in ops.cpp (thread 0 only) ----
++int a16x_enabled(void) { return a16x_get() != NULL; }
++int a16x_used(void) { a16x_t * x = a16x_get(); return x && x->n_used > 0 ? x->n_used : 2; }
++int a16x_ready(int layer, int e) {
++    a16x_t * x = a16x_get();
++    return x && layer >= 0 && layer < A16X_L && e >= 0 && e < A16X_E && x->state[layer][e] == A16X_READY;
++}
++void a16x_note(int kind) {
++    a16x_t * x = a16x_get();
++    if (!x) return;
++    if (kind == 0) x->n_hit++;
++    else if (kind == 1) x->n_sub++;
++    else x->n_stall++;
++}
++// the router truly preferred this expert (before any substitution)
++void a16x_pref(int layer, int e) {
++    a16x_t * x = a16x_get();
++    if (x && layer >= 0 && layer < A16X_L && e >= 0 && e < A16X_E) x->pref[layer][e]++;
++}
++// the router preferred this expert but it was not resident: load it once that happened often enough
++void a16x_wish(int layer, int e) {
++    a16x_t * x = a16x_get();
++    if (!x || !x->want_thr || layer < 0 || layer >= A16X_L || e < 0 || e >= A16X_E) return;
++    if (++x->want[layer][e] >= x->want_thr && x->inflight < x->max_inflight && x->tick_loads < x->rate) {
++        x->tick_loads++;
++        a16x_request(x, layer, e, 0);
++    }
++}
+diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
+index 31052fc..446e126 100644
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -4419,47 +4419,37 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+ #if defined __ARM_NEON
+ 
+-    ggml_int8x16x4_t q1b;
+-    ggml_int8x16x4_t q8b;
+-
+     float sumf = 0;
+-    for (int i = 0; i < nb; ++i) {
+-
+-        const int8_t   * q8 = y[i].qs;
+-        const uint8_t  * qs = x[i].qs;
+-        const uint16_t * qh = x[i].qh;
+-
+-        int sumi1 = 0, sumi2 = 0, sumi3 = 0;
+-
+-        for (int ib = 0; ib < QK_K/32; ib += 2) {
+-
+-            q1b.val[0] = vcombine_s8(vld1_s8((const int8_t *)(iq1s_grid + (qs[0] | ((qh[ib+0] << 8) & 0x700)))),
+-                                     vld1_s8((const int8_t *)(iq1s_grid + (qs[1] | ((qh[ib+0] << 5) & 0x700)))));
+-            q1b.val[1] = vcombine_s8(vld1_s8((const int8_t *)(iq1s_grid + (qs[2] | ((qh[ib+0] << 2) & 0x700)))),
+-                                     vld1_s8((const int8_t *)(iq1s_grid + (qs[3] | ((qh[ib+0] >> 1) & 0x700)))));
+-            q1b.val[2] = vcombine_s8(vld1_s8((const int8_t *)(iq1s_grid + (qs[4] | ((qh[ib+1] << 8) & 0x700)))),
+-                                     vld1_s8((const int8_t *)(iq1s_grid + (qs[5] | ((qh[ib+1] << 5) & 0x700)))));
+-            q1b.val[3] = vcombine_s8(vld1_s8((const int8_t *)(iq1s_grid + (qs[6] | ((qh[ib+1] << 2) & 0x700)))),
+-                                     vld1_s8((const int8_t *)(iq1s_grid + (qs[7] | ((qh[ib+1] >> 1) & 0x700)))));
+-            qs += 8;
+-
+-            q8b = ggml_vld1q_s8_x4(q8); q8 += 64;
+-
+-            const int32x4_t p1 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q1b.val[0], q8b.val[0]), q1b.val[1], q8b.val[1]);
+-            const int32x4_t p2 = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q1b.val[2], q8b.val[2]), q1b.val[3], q8b.val[3]);
+-
+-            const int ls1 = 2*((qh[ib+0] >> 12) & 7) + 1;
+-            const int ls2 = 2*((qh[ib+1] >> 12) & 7) + 1;
+-            sumi1 += vaddvq_s32(p1) * ls1;
+-            sumi2 += vaddvq_s32(p2) * ls2;
+-            sumi3 += (y[i].bsums[2*ib+0] + y[i].bsums[2*ib+1]) * ls1 * (qh[ib+0] & 0x8000 ? -1 : 1)
+-                   + (y[i].bsums[2*ib+2] + y[i].bsums[2*ib+3]) * ls2 * (qh[ib+1] & 0x8000 ? -1 : 1);
+-
++    for (int i=0; i<nb; i++) {
++        const uint16x8_t high=vld1q_u16(x[i].qh);
++        const int16x8_t ls=vreinterpretq_s16_u16(vorrq_u16(vandq_u16(vshrq_n_u16(high,11),vdupq_n_u16(14)),vdupq_n_u16(1)));
++        const int16x8_t signs=vshrq_n_s16(vreinterpretq_s16_u16(high),15);
++        const int16x8_t signed_ls=vsubq_s16(veorq_s16(ls,signs),signs);
++        int16x8_t sums=vpaddq_s16(vld1q_s16(y[i].bsums),vld1q_s16(y[i].bsums+8));
++        int32x4_t adj=vmull_s16(vget_low_s16(sums),vget_low_s16(signed_ls));
++        adj=vmlal_high_s16(adj,sums,signed_ls);
++        int32x4_t parts[2];
++        for(int z=0;z<2;z++){
++            int32x4_t pp[4];
++            #pragma clang loop unroll(full)
++            for (int g=0;g<4;g++){
++                const int idx=z*4+g;
++                const uint16_t h=x[i].qh[idx];
++                const uint8_t *q=x[i].qs+idx*4;
++                const int8_t *v=y[i].qs+idx*32;
++                int8x16_t p=vcombine_s8(
++                    vld1_s8((const int8_t*)&iq1s_grid[q[0]|((h&7)<<8)]),
++                    vld1_s8((const int8_t*)&iq1s_grid[q[1]|((h<<5)&0x700)]));
++                int8x16_t t=vcombine_s8(
++                    vld1_s8((const int8_t*)&iq1s_grid[q[2]|((h<<2)&0x700)]),
++                    vld1_s8((const int8_t*)&iq1s_grid[q[3]|((h>>1)&0x700)]));
++                pp[g]=vdotq_s32(vdotq_s32(vdupq_n_s32(0),p,vld1q_s8(v)),t,vld1q_s8(v+16));
++            }
++            parts[z]=vpaddq_s32(vpaddq_s32(pp[0],pp[1]),vpaddq_s32(pp[2],pp[3]));
+         }
+-
+-        sumf += y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d) * (sumi1 + sumi2 + IQ1S_DELTA * sumi3);
++        const int32x4_t acc=vmlal_s16(vmull_s16(vmovn_s32(parts[0]),vget_low_s16(ls)),vmovn_s32(parts[1]),vget_high_s16(ls));
++        sumf+=y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d) * (vaddvq_s32(acc)+IQ1S_DELTA * vaddvq_s32(adj));
+     }
+-
+     *s = sumf;
+ 
+ #else
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a645f2b..0e85e3e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -493,7 +493,12 @@ typedef pthread_mutex_t    ggml_mutex_t;
+ #endif
+ 
+ // Threadpool def
++#include "a16-cache.h"
++#include "a16-io.h"
++#include "a16-xstore.h"
+ struct ggml_threadpool {
++    a16_io *io;
++    a16_cache *a16;
+     ggml_mutex_t mutex;       // mutex for cond.var
+     ggml_cond_t  cond;        // cond.var for waiting for new work
+ 
+@@ -1830,6 +1835,91 @@ static void ggml_compute_forward_mul_mat_id(
+ #endif
+     }
+ 
++#if defined(_WIN32)
++    {
++        // Resident expert path: every selected expert is pinned in RAM before the kernels run, and
++        // each worker owns a fixed range of rows of every (token, slot) pair. Any expert quant type.
++        a16x_t * xs = a16x_get();
++        int xl = -1;
++        if (xs && ne02 == A16X_E && ne03 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++            src1->type != vec_dot_type && ids->nb[0] == 4 && n_ids <= 8 && ids->ne[1] <= 64 && ids->ne[1] == ne12 &&
++            (ne11 == 1 || ne11 == n_ids) && (ne01 % 16) == 0 &&
++            sscanf(src0->name, "blk.%d.", &xl) == 1 && xl >= 0 && xl < A16X_L && xs->registered[xl]) {
++            const int64_t ntok = ids->ne[1];
++            const int64_t pt0 = !ith && xs->verbose ? a16x_now_us() : 0;
++            const int64_t qt0 = xs->verbose ? a16x_now_us() : 0;
++            if (!ith) {
++                for (int64_t t = 0; t < ntok; t++) for (int j = 0; j < n_ids; j++) {
++                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
++                    if (e >= 0) a16x_wait(xs, xl, e);
++                }
++            }
++            const int64_t pt1 = pt0 ? a16x_now_us() : 0;
++            ggml_barrier(params->threadpool);
++            const int64_t pt2 = pt0 ? a16x_now_us() : 0;
++            const size_t stride = ggml_row_size(vec_dot_type, ne10);
++            const ggml_vec_dot_t dot = type_traits_cpu[type].vec_dot;
++            const int64_t first = (ne01/16*ith/nth)*16, end = (ne01/16*(ith+1)/nth)*16;
++            for (int64_t t = 0; t < ntok; t++) for (int j = 0; j < n_ids; j++) {
++                const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
++                float * y = (float *) ((char *) dst->data + j*nb1 + t*nb2);
++                if (e < 0) {
++                    if (!ith) memset(y, 0, ne0*sizeof(float));
++                    continue;
++                }
++                const char * w = (const char *) src0->data + (size_t) e*nb02;
++                const char * x = (const char *) params->wdata + ((j % ne11) + t*ne11)*stride;
++                for (int64_t r = first; r < end; r++) dot(ne00, y + r, 0, w + r*nb01, 0, x, 0, 1);
++            }
++            const int64_t pt3 = pt0 ? a16x_now_us() : 0;
++            if (qt0 && ith < 32) { const int64_t q1 = a16x_now_us(); xs->thr_us[ntok > 1][ith] += q1 - (ith ? qt0 : pt2); xs->thr_wall[ntok > 1][ith] += q1 - qt0; }
++            ggml_compute_forward_mul_mat_id_scale(params, dst);
++            if (pt0) {
++                const int b = ntok > 1;
++                xs->prof[b][0] += pt1 - pt0; xs->prof[b][1] += pt2 - pt1; xs->prof[b][2] += pt3 - pt2; xs->prof[b][3] += a16x_now_us() - pt3;
++                xs->prof_n[b] += ntok * n_ids; xs->prof_type[b][type == GGML_TYPE_Q1_0 ? 0 : type == GGML_TYPE_IQ1_S ? 1 : 2] += pt3 - pt2;
++            }
++            return;
++        }
++    }
++#endif
++    if (params->threadpool->io && type == GGML_TYPE_IQ1_S && src1->type == GGML_TYPE_F32 &&
++        dst->type==GGML_TYPE_F32 && ne02==384 && ne03==1 && ne12==1 && ne13==1 && ids->ne[1]==1 &&
++        (ne11==1 || ne11==n_ids) && n_ids==2 && ids->nb[0]==4 && (ne01==2304 || ne01==5120)) {
++        const int32_t *sel=ids->data;
++        if (sel[0]>=0 && sel[0]<ne02 && sel[1]>=0 && sel[1]<ne02) {
++            if(!ith) a16_finish(params->threadpool->io,src0);
++            ggml_barrier(params->threadpool);
++            const size_t stride=ggml_row_size(vec_dot_type,ne10);
++            const ggml_vec_dot_t dot=type_traits_cpu[type].vec_dot;
++            // Each worker owns a cache-line-aligned range of rows from both experts.
++            const int64_t first=(ne01/16*ith/nth)*16, end=(ne01/16*(ith+1)/nth)*16;
++            for(int j=0;j<2;j++){
++                const char *w=(const char *)src0->data+sel[j]*nb02;
++                const char *x=(const char *)params->wdata+(j%ne11)*stride;
++                float *y=(float *)((char *)dst->data+j*nb1);
++                for(int64_t r=first;r<end;r++)dot(ne00,y+r,0,w+r*nb01,0,x,0,1);
++            }
++            return;
++        }
++    }
++#if defined(_WIN32)
++    if (ith == 0) {
++        // Batches too large for the resident path above still run on the store's experts. Mark every
++        // selected expert as used and load the few that are not resident through the store. Without
++        // this the store sees none of a large prompt batch: it evicts experts the batch is reading,
++        // they fault back in unaccounted, and the working set grows past the budget until Windows
++        // runs out of RAM (seen with a 15K-token agent prompt at -ub 256).
++        a16x_t * xs = a16x_get();
++        int xl = -1;
++        if (xs && ne02 == A16X_E && ids->nb[0] == 4 && sscanf(src0->name, "blk.%d.", &xl) == 1 && xl >= 0 && xl < A16X_L && xs->registered[xl]) {
++            for (int64_t t = 0; t < ids->ne[1]; t++) for (int j = 0; j < n_ids; j++) {
++                const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
++                if (e >= 0) a16x_wait(xs, xl, e);
++            }
++        }
++    }
++#endif
+     if (ith == 0) {
+         // initialize matrix_row_counts
+         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
+@@ -1852,6 +1942,69 @@ static void ggml_compute_forward_mul_mat_id(
+         }
+     }
+ 
++
++#if defined(_WIN32)
++    // Gather consecutive active expert weights into a single Windows read-ahead
++    // call, or let separate worker threads request independent ranges.
++    a16_slot ** a16_rows = NULL;
++    const char * a16_env = getenv("A16_EXPERT_READ");
++    int a16_mode = a16_env ? atoi(a16_env) : 0;
++    if (params->threadpool->io && ids->ne[1]==1) {
++        if (!ith) a16_finish(params->threadpool->io,src0);
++        a16_mode=0;
++    }
++    if (a16_mode == 4 && (ids->ne[1] > 1 || params->threadpool->n_threads != 12)) a16_mode=3;
++    if (a16_mode && n_as == 384 && nb02 >= 1048576 && nb02 <= 8388608) {
++        ggml_barrier(params->threadpool);
++
++        const struct ggml_tensor * mats[3] = {src0};
++        int nm = 1;
++        if (a16_mode >= 3) {
++            // All three projections use the same router output. Request them
++            // together on the first occurrence, even across GGUF shards.
++            const struct ggml_cgraph * graph = params->threadpool->cgraph;
++            nm = 0;
++            for (int k = 0; k < graph->n_nodes && nm < 3; ++k) {
++                const struct ggml_tensor * op = graph->nodes[k];
++                if (op->op == GGML_OP_MUL_MAT_ID && op->src[2] == ids && op->src[0]->ne[2] == 384) {
++                    mats[nm++] = op->src[0];
++                }
++            }
++            if (mats[0] != src0) nm = 0;
++        }
++        const int workers = a16_mode == 1 ? 1 : nth;
++        if (a16_mode == 4) {
++            if (ith==0 && nm) a16_begin(&params->threadpool->a16,mats,nm,matrix_row_counts);
++            ggml_barrier(params->threadpool);
++            a16_cache *cache=params->threadpool->a16;
++            if (cache && nm) {
++                int active=0;
++                for (int a=0;a<384;a++) if (matrix_row_counts[a]) {
++                    for (int m=0;m<nm;m++) if (active++%nth==ith) a16_issue(cache->active[m][a]);
++                }
++            }
++            ggml_barrier(params->threadpool);
++            if (cache && ith==0) for (int m=0;m<3;m++) if(cache->mats[m]==src0) {
++                for (int a=0;a<384;a++) a16_wait(cache,cache->active[m][a]);
++            }
++        } else if (ith < workers && nm) {
++            WIN32_MEMORY_RANGE_ENTRY ranges[384*3];
++            int nr = 0, active = 0;
++            for (int a = 0; a < n_as; ++a) {
++                if (!matrix_row_counts[a]) continue;
++                for (int mi = 0; mi < nm; ++mi) {
++                    if (active++ % workers != ith) continue;
++                    const size_t stride = mats[mi]->nb[2];
++                    ranges[nr].VirtualAddress = (char *) mats[mi]->data + a * stride;
++                    ranges[nr].NumberOfBytes = stride;
++                    ++nr;
++                }
++            }
++            if (nr) PrefetchVirtualMemory(GetCurrentProcess(), nr, ranges, 0);
++        }
++    }
++#endif
++
+     // reset current_chunk
+     for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
+         atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+@@ -1860,6 +2013,10 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+     ggml_barrier(params->threadpool);
+ 
++    if (a16_mode==4 && params->threadpool->a16 && n_as==384) {
++        a16_cache *cache=params->threadpool->a16;
++        for (int m=0;m<3;m++) if(cache->mats[m]==src0) a16_rows=cache->active[m];
++    }
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 
+@@ -1868,11 +2025,14 @@ static void ggml_compute_forward_mul_mat_id(
+         }
+ 
+         // tiled takes over if profitable for this expert (see tiled.h)
+-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
++        if (!a16_rows && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+             continue;
+         }
+ 
+         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
++        if (a16_rows && a16_rows[cur_a] && a16_rows[cur_a]->key==src0_cur) {
++            src0_cur=a16_rows[cur_a]->data+a16_rows[cur_a]->delta;
++        }
+         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+ 
+@@ -2963,6 +3123,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+ 
+     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+     ggml_aligned_free(threadpool->workers, workers_size);
++    a16_drop_io(threadpool->io);
++    a16_release(threadpool->a16);
+     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+ }
+ 
+@@ -3266,23 +3428,22 @@ struct ggml_cplan ggml_graph_plan(
+ // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
+ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+ 
+-static int ggml_cpu_try_fuse_ops(
++// Number of following nodes that node_n fuses with (0 when it does not fuse). Pure, so every thread gets the same answer.
++static int ggml_cpu_fuse_len(
+         const struct ggml_cgraph * cgraph,
+         const int node_n,
+-        const struct ggml_compute_params * params,
+         const struct ggml_cplan * cplan) {
+-
+     if (ggml_cpu_disable_fusion || cplan->use_ref) {
+         return 0;
+     }
+ 
+-    struct ggml_tensor * node = cgraph->nodes[node_n];
++    const struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+     if (node->op == GGML_OP_RMS_NORM) {
+         // RMS_NORM + MUL fusion
+         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+         if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+-            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
++            const struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+             const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
+                 ? mul_node->src[1] : mul_node->src[0];
+             if (node->src[0]->type  == GGML_TYPE_F32 &&
+@@ -3290,8 +3451,6 @@ static int ggml_cpu_try_fuse_ops(
+                 mul_w->type         == GGML_TYPE_F32 &&
+                 mul_w->ne[0]        == node->ne[0]   &&
+                 mul_w->nb[0]        == sizeof(float)) {
+-
+-                ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+                 return 1;
+             }
+         }
+@@ -3300,6 +3459,95 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++static int ggml_cpu_try_fuse_ops(
++        const struct ggml_cgraph * cgraph,
++        const int node_n,
++        const struct ggml_compute_params * params,
++        const struct ggml_cplan * cplan) {
++
++    if (ggml_cpu_disable_fusion || cplan->use_ref) {
++        return 0;
++    }
++
++    struct ggml_tensor * node = cgraph->nodes[node_n];
++
++    if (ggml_cpu_fuse_len(cgraph, node_n, cplan) == 1) {
++        ggml_compute_forward_rms_norm_mul_fused(params, node, cgraph->nodes[node_n + 1]);
++        return 1;
++    }
++
++    return 0;
++}
++
++// Round 5: serial runs.
++// A decode graph of this model has about 3300 nodes and about 2000 of them are element-wise work on a few
++// thousand floats. Each one used to wake all threads and end in a barrier, which costs more than the
++// arithmetic. With A16_SERIAL=<max elements> thread 0 computes such a node alone and the barrier between
++// two consecutive serial nodes is dropped. Every thread evaluates the same pure predicates, so they all
++// agree on which barriers exist.
++static int a16_serial_limit(void) {
++    static int limit = -1;
++    if (limit < 0) {
++        const char * e = getenv("A16_SERIAL");
++        limit = e ? atoi(e) : 0;
++        if (limit < 0) limit = 0;
++    }
++    return limit;
++}
++
++static bool a16_serial_op(const struct ggml_tensor * node, int limit) {
++    if (ggml_nelements(node) > limit) {
++        return false;
++    }
++    switch (node->op) {
++        // none of these calls ggml_barrier or touches the threadpool chunk counter
++        case GGML_OP_ADD:
++        case GGML_OP_SUB:
++        case GGML_OP_MUL:
++        case GGML_OP_DIV:
++        case GGML_OP_SQR:
++        case GGML_OP_SQRT:
++        case GGML_OP_SCALE:
++        case GGML_OP_SUM_ROWS:
++        case GGML_OP_RMS_NORM:
++        case GGML_OP_CONCAT:
++        case GGML_OP_CPY:
++        case GGML_OP_DUP:
++        case GGML_OP_CONT:
++        case GGML_OP_ROPE:
++        case GGML_OP_GLU:
++        case GGML_OP_UNARY:
++        case GGML_OP_CLAMP:
++        case GGML_OP_SOFT_MAX:
++        case GGML_OP_GET_ROWS:
++        case GGML_OP_DSV4_HC_COMB:
++        case GGML_OP_DSV4_HC_PRE:
++        case GGML_OP_DSV4_HC_POST:
++            return true;
++        default:
++            return false;
++    }
++}
++
++// true when node_n (together with the node it fuses with, if any) is computed by thread 0 alone
++static bool a16_serial_node(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_cplan * cplan, int limit) {
++    if (!a16_serial_op(cgraph->nodes[node_n], limit)) {
++        return false;
++    }
++    return ggml_cpu_fuse_len(cgraph, node_n, cplan) == 0 || a16_serial_op(cgraph->nodes[node_n + 1], limit);
++}
++
++// index of the next node that is actually computed, or -1
++static int a16_next_computed(const struct ggml_cgraph * cgraph, int node_n) {
++    for (int i = node_n + 1; i < cgraph->n_nodes; i++) {
++        const struct ggml_tensor * node = cgraph->nodes[i];
++        if (!ggml_op_is_empty(node->op) && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++            return i;
++        }
++    }
++    return -1;
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3328,6 +3576,22 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const bool trace=state->ith==0 && getenv("A16_TRACE") && cgraph->n_nodes>3000;
++    const bool trace_small=state->ith==0 && !trace && cgraph->n_nodes>100 && getenv("A16_TRACE");
++    const int64_t small_t0=trace_small?ggml_time_us():0;
++    int64_t fdt[10]={0};
++    int64_t a16_split[3]={0}, a16_prev_end=trace?ggml_time_us():0;
++    PROCESS_MEMORY_COUNTERS a16pc; a16pc.cb=sizeof(a16pc);
++    DWORD flast=0, fstart=0;
++    if(trace||trace_small){K32GetProcessMemoryInfo(GetCurrentProcess(),&a16pc,sizeof(a16pc));flast=fstart=a16pc.PageFaultCount;}
++    a16x_t * xs = a16x_get();
++    if (xs && !state->ith && cgraph->n_nodes>3000) a16x_tick(xs, cgraph);
++    int64_t detail[GGML_OP_COUNT+15]={0}, count[GGML_OP_COUNT+15]={0};
++    int64_t dt[10]={0}, last=trace?ggml_time_us():0;
++    int batch=0;
++    // the page-fault counter is a system call per node; only A16_TRACE=2 pays for it
++    const bool trace_faults = trace && atoi(getenv("A16_TRACE")) > 1;
++    const int serial_limit = params.nth > 1 ? a16_serial_limit() : 0;
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3342,23 +3606,89 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+-        if (n_fused > 0) {
+-            node_n += n_fused;
++        const int64_t a16_t0 = trace && node->op==GGML_OP_MUL_MAT_ID ? ggml_time_us() : 0;
++        const bool serial = serial_limit && a16_serial_node(cgraph, node_n, cplan, serial_limit);
++        if (serial) {
++            // thread 0 computes the whole node, the others only step over it
++            if (state->ith == 0) {
++                struct ggml_compute_params alone = params;
++                alone.nth = 1;
++                const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &alone, cplan);
++                if (n_fused > 0) {
++                    node_n += n_fused;
++                } else {
++                    ggml_compute_forward(&alone, node);
++                }
++            } else {
++                node_n += ggml_cpu_fuse_len(cgraph, node_n, cplan);
++            }
+         } else {
+-            ggml_compute_forward(&params, node);
++            const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
++            if (n_fused > 0) {
++                node_n += n_fused;
++            } else {
++                ggml_compute_forward(&params, node);
++            }
++        }
++        if (a16_t0) { const int64_t n1 = ggml_time_us(); a16_split[0] += n1 - a16_t0; a16_split[1] -= n1; }
++
++        // No barrier between two serial nodes: only thread 0 works on either of them.
++        bool skip_barrier = false;
++        if (serial) {
++            const int next = a16_next_computed(cgraph, node_n);
++            skip_barrier = next >= 0 && a16_serial_node(cgraph, next, cplan, serial_limit);
+         }
+ 
+-        if (state->ith == 0 && cplan->abort_callback &&
++        if (tp->io && !state->ith && node->op==GGML_OP_ARGSORT) a16_schedule(tp->io,cgraph,node_n,node);
++        // inside a serial run the other threads are already ahead, so an abort waits for the run's last node
++        if (state->ith == 0 && !skip_barrier && cplan->abort_callback &&
+                 cplan->abort_callback(cplan->abort_callback_data)) {
+             atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+             tp->ec    = GGML_STATUS_ABORTED;
+         }
+ 
+-        if (node_n + 1 < cgraph->n_nodes) {
++        if (node_n + 1 < cgraph->n_nodes && !skip_barrier) {
+             ggml_barrier(state->threadpool);
+         }
++        if (a16_t0) { const int64_t n2 = ggml_time_us(); a16_split[1] += n2; a16_split[2] += a16_t0 - a16_prev_end; }
++        if (trace) a16_prev_end = ggml_time_us();
++        if (trace) {
++            int key=0;
++            if (node->op==GGML_OP_MUL_MAT_ID) {
++                key=1; batch=node->src[2]->ne[1];
++            } else if (node->op==GGML_OP_MUL_MAT) {
++                const char *n=node->src[0]->name;
++                key=strstr(n,"shexp")?2:strstr(n,"attn")?3:strstr(n,"output.weight")?4:5;
++            } else if (node->op==GGML_OP_GET_ROWS) key=6;
++            const int64_t end=ggml_time_us();
++            int op=node->op;
++            if(op==GGML_OP_MUL_MAT) {
++                const char *name=node->src[0]->name;
++                const char *cats[]={"attn_output_a","attn_output_b","attn_q_a","attn_q_b","attn_kv","ffn_gate_inp","shexp","hc_","output.weight","lora"};
++                for(int z=0;z<10;z++) if(strstr(name,cats[z])){op=GGML_OP_COUNT+z;break;}
++            }
++            detail[op]+=end-last;count[op]++;
++            dt[key]+=end-last;last=end;
++            if (trace_faults) {
++                K32GetProcessMemoryInfo(GetCurrentProcess(),&a16pc,sizeof(a16pc));
++                fdt[key]+=a16pc.PageFaultCount-flast;flast=a16pc.PageFaultCount;
++            }
++        }
+     }
++    if(!state->ith && tp->io) a16_finish(tp->io,NULL);
++    if(trace_small){
++        K32GetProcessMemoryInfo(GetCurrentProcess(),&a16pc,sizeof(a16pc));
++        fprintf(stderr,"SMALL %d %lld %lu\n",cgraph->n_nodes,(long long)(ggml_time_us()-small_t0),(unsigned long)(a16pc.PageFaultCount-fstart));
++    }
++    if(trace)fprintf(stderr,"MMID_SPLIT %d forward=%lld barrier=%lld before=%lld\n",batch,(long long)a16_split[0],(long long)a16_split[1],(long long)a16_split[2]);
++    if(trace)fprintf(stderr,"FAULTS %d %lld %lld %lld %lld %lld %lld %lld\n",batch,fdt[0],fdt[1],fdt[2],fdt[3],fdt[4],fdt[5],fdt[6]);
++    if(trace && (batch==1 || getenv("A16_TRACE_ALL"))){
++        const char *cats[]={"attn_output_a","attn_output_b","attn_q_a","attn_q_b","attn_kv","ffn_gate_inp","shexp","hc_","output.weight","lora"};
++        fprintf(stderr,batch==1?"DETAIL":"DETAILB%d",batch);
++        for(int i=0;i<GGML_OP_COUNT+10;i++)if(count[i])fprintf(stderr," %s=%lld/%lld",i<GGML_OP_COUNT?ggml_op_name(i):cats[i-GGML_OP_COUNT],detail[i],count[i]);
++        fprintf(stderr,"\n");
++    }
++    if(trace)fprintf(stderr,"TIME %d %lld %lld %lld %lld %lld %lld %lld\n",batch,dt[0],dt[1],dt[2],dt[3],dt[4],dt[5],dt[6]);
+ 
+ #ifdef GGML_USE_OPENMP
+     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
+@@ -3523,6 +3853,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+     {
+         threadpool->cgraph           = cgraph;
+         threadpool->cplan            = cplan;
++        threadpool->io = getenv("A16_OVERLAP") && !getenv("A16_XSTORE") ?calloc(1,sizeof(a16_io)):NULL;
++        threadpool->a16              = NULL;
+         threadpool->n_graph          = 0;
+         threadpool->n_barrier        = 0;
+         threadpool->n_barrier_passed = 0;
+@@ -4143,3 +4475,4 @@ void ggml_cpu_init(void) {
+ 
+     ggml_critical_section_end();
+ }
++
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f188691..51db75d 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "ops.h"
+ 
+ #include "ggml-cpu.h"
+@@ -9,6 +11,16 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++// A16 resident expert store, implemented in ggml-cpu.c (a16-xstore.h)
++extern "C" {
++    int  a16x_enabled(void);
++    int  a16x_ready(int layer, int e);
++    void a16x_note(int kind);
++    void a16x_wish(int layer, int e);
++    void a16x_pref(int layer, int e);
++    int  a16x_used(void);
++    void a16x_look(int layer, const float * x, int n);
++}
+ #include <cfloat>
+ #include <cmath>
+ 
+@@ -8856,7 +8868,34 @@ static void ggml_compute_forward_argsort_f32(
+ 
+     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+ 
+-    for (int64_t i = ith; i < nr; i += nth) {
++    // Optional approximate router for one A16 process/one slot. Favor
++    // experts recently used in this layer only, within the top R candidates.
++    // Multi-row prompt passes seed the recency list with the real router IDs.
++    static thread_local int recent[40][384] = {};
++    static thread_local int tick[40] = {};
++    const char * cfg = ne0 == 384 ? std::getenv("A16_HOT_RANK") : nullptr;
++    int layer = -1;
++    const int rank = cfg ? std::atoi(cfg) : 0;
++    // Round 5: with the resident expert store the router asks what is pinned in RAM instead of
++    // guessing from recency. Slot s keeps the true candidate when it is resident; otherwise it takes
++    // the best resident candidate within the top `rank` whose score is at least margin[s] times the
++    // true candidate's, and the true candidate is loaded in the background for later tokens.
++    static const bool xs_on = a16x_enabled() != 0;
++    static const int   x_env_used = std::getenv("A16_USED") ? std::atoi(std::getenv("A16_USED")) : 0;
++    static const int   x_wish_top = std::getenv("A16_XWISH_TOP") ? std::atoi(std::getenv("A16_XWISH_TOP")) : 2;
++    const int x_used = x_env_used > 0 ? x_env_used : (xs_on ? a16x_used() : 2);
++    static const float x_m0   = std::getenv("A16_CLOSE")  ? (float) std::atof(std::getenv("A16_CLOSE"))  : 0.0f;
++    static const float x_m1   = std::getenv("A16_CLOSE2") ? (float) std::atof(std::getenv("A16_CLOSE2")) : 0.0f;
++    const bool xroute = xs_on && ne0 == 384 && order==GGML_SORT_ORDER_DESC &&
++        std::sscanf(dst->name,"ffn_moe_argsort-%d",&layer)==1 && layer>=0 && layer<40;
++    const bool hot = !xroute && rank>=3 && rank<=64 && order==GGML_SORT_ORDER_DESC &&
++        std::sscanf(dst->name,"ffn_moe_argsort-%d",&layer)==1 && layer>=0 && layer<40;
++    if ((hot || xroute) && ith!=0) return;
++    if (hot && nr>1) {
++        std::fill_n(recent[layer],384,0);
++        tick[layer]=0;
++    }
++    for (int64_t i = ith; i < nr; i += ((hot || xroute) ? 1 : nth)) {
+         const float * src_data = (float *)((char *) src0->data + i*nb01);
+ 
+         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+@@ -8872,6 +8911,115 @@ static void ggml_compute_forward_argsort_f32(
+ 
+             case GGML_SORT_ORDER_DESC:
+                 std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC>{src_data});
++                if (xroute) {
++                    static FILE * xlog = std::getenv("A16_XLOG") ? std::fopen(std::getenv("A16_XLOG"), "wb") : nullptr;
++                    if (xlog) {
++                        const int32_t head[4] = { layer, (int32_t) i, (int32_t) nr, 0 };
++                        std::fwrite(head, sizeof(head), 1, xlog);
++                        std::fwrite(src_data, sizeof(float), 384, xlog);
++                        if (layer == 39 && i == nr - 1) std::fflush(xlog);
++                    }
++                    // Measurement only (A16_XLOOK=1): how well does this layer's router input predict
++                    // the routing of the layers after it?
++                    static const bool look = std::getenv("A16_XLOOK") != nullptr;
++                    if (look && nr == 1) {
++                        enum { D = 6, K = 16 };
++                        static std::vector<float> W[40];
++                        static int pred[40][D][K];
++                        static bool have[40][D];
++                        static long long hits[D][3], total[D], ticks;
++                        const ggml_tensor * t = src0;
++                        for (int d = 0; d < 10 && t && !(t->op == GGML_OP_MUL_MAT && std::strstr(t->src[0]->name, "ffn_gate_inp")); d++) t = t->src[0];
++                        if (t && t->op == GGML_OP_MUL_MAT && t->src[0]->type == GGML_TYPE_BF16 && t->src[1]->type == GGML_TYPE_F32 && t->src[0]->ne[1] == 384) {
++                            const int64_t n = t->src[0]->ne[0];
++                            if (W[layer].empty()) {
++                                W[layer].resize((size_t) n*384);
++                                ggml_bf16_to_fp32_row((const ggml_bf16_t *) t->src[0]->data, W[layer].data(), n*384);
++                            }
++                            for (int d = 0; d < D; d++) if (have[layer][d]) {
++                                total[d] += 2;
++                                for (int s = 0; s < 2; s++) for (int q = 0; q < K; q++) if (pred[layer][d][q] == dst_data[s]) {
++                                    hits[d][0] += q < 4; hits[d][1] += q < 8; hits[d][2]++;
++                                    break;
++                                }
++                                have[layer][d] = false;
++                            }
++                            const float * x = (const float *) t->src[1]->data;
++                            for (int d = 0; d < D; d++) {
++                                const int tl = layer + d + 1;
++                                if (tl >= 40 || W[tl].empty()) continue;
++                                float sc[384]; int idx[384];
++                                for (int e = 0; e < 384; e++) { ggml_vec_dot_f32((int) n, sc + e, 0, W[tl].data() + (size_t) e*n, 0, x, 0, 1); idx[e] = e; }
++                                std::partial_sort(idx, idx + K, idx + 384, [&](int a, int b) { return sc[a] > sc[b]; });
++                                std::copy(idx, idx + K, pred[tl][d]);
++                                have[tl][d] = true;
++                            }
++                            if (layer == 39 && ++ticks % 32 == 0) {
++                                std::fprintf(stderr, "A16LOOK");
++                                for (int d = 0; d < D; d++) std::fprintf(stderr, " d%d: top4 %.3f top8 %.3f top16 %.3f |", d + 1,
++                                    total[d] ? (double) hits[d][0]/total[d] : 0, total[d] ? (double) hits[d][1]/total[d] : 0, total[d] ? (double) hits[d][2]/total[d] : 0);
++                                std::fprintf(stderr, "\n");
++                            }
++                        } else if (layer == 0 && ticks++ == 0) {
++                            std::fprintf(stderr, "A16LOOK: router input not found\n");
++                        }
++                    }
++                    {
++                        // hand the router input to the look-ahead prefetcher
++                        const ggml_tensor * g = src0;
++                        for (int d = 0; d < 10 && g && !(g->op == GGML_OP_MUL_MAT && std::strstr(g->src[0]->name, "ffn_gate_inp")); d++) g = g->src[0];
++                        if (g && g->op == GGML_OP_MUL_MAT && g->src[1]->type == GGML_TYPE_F32 && i < g->src[1]->ne[1]) {
++                            a16x_look(layer, (const float *) ((const char *) g->src[1]->data + i*g->src[1]->nb[1]), (int) g->src[1]->ne[0]);
++                        }
++                    }
++                    for (int s = 0; s < x_used && s < ne0; s++) a16x_pref(layer, dst_data[s]);
++                    for (int s = 0; s < x_used && s < ne0; s++) {
++                        const int c = dst_data[s];
++                        if (a16x_ready(layer, c)) { a16x_note(0); continue; }
++                        const float sc = src_data[c];
++                        const float m = s == 0 ? x_m0 : x_m1;
++                        int found = -1;
++                        if (rank > s + 1 && (m <= 0 || sc > 0)) {
++                            for (int q = s + 1; q < rank && q < ne0; q++) {
++                                if (m > 0 && src_data[dst_data[q]] < m*sc) break;
++                                if (a16x_ready(layer, dst_data[q])) { found = q; break; }
++                            }
++                        }
++                        if (found >= 0) {
++                            std::rotate(dst_data + s, dst_data + found, dst_data + found + 1);
++                            if (s < x_wish_top) a16x_wish(layer, c);
++                            a16x_note(1);
++                        } else {
++                            a16x_note(2);
++                        }
++                    }
++                }
++                if (hot) {
++                    const int t=++tick[layer];
++                    if (nr==1 && t>1) {
++                        const char * relative=getenv("A16_CLOSE");
++                        const float cutoff=relative?std::atof(relative):1.f;
++                        const int first=dst_data[0];
++                        const float best=src_data[first];
++                        if (relative && best>0 && !(recent[layer][first] && t-recent[layer][first]<=24)) {
++                            for(int q=1;q<rank && src_data[dst_data[q]]>=cutoff*best;q++) {
++                                const int seen=recent[layer][dst_data[q]];
++                                if(seen && t-seen<=24) {
++                                    std::rotate(dst_data,dst_data+q,dst_data+q+1);
++                                    break;
++                                }
++                            }
++                        }
++                        for (int q=1;q<rank;q++) {
++                            const int seen=recent[layer][dst_data[q]];
++                            if (seen>0 && t-seen<=32) {
++                                std::swap(dst_data[1],dst_data[q]);break;
++                            }
++                        }
++                    }
++                    recent[layer][dst_data[0]]=recent[layer][dst_data[1]]=t;
++                    if (layer==0 && (t==2 || t%32==0)) std::fprintf(stderr,"A16 approximate router rank=%d step=%d\n",rank,t);
++                }
+                 break;
+ 
+             default:
+@@ -9599,6 +9747,116 @@ static void ggml_flash_attn_ext_reduce_partials(
+     }
+ }
+ 
++// A16 decode attention for long contexts. All query heads of this model share one K/V head, so the
++// keys are split across the threads and every thread runs the two matrix products (scores, then
++// values) for all heads over its own key range, one tile of keys at a time. Each K/V row is read
++// once per layer instead of once per pair of heads, and the products go through the same GEMM
++// kernel as prompt processing. Writes [M, S, VKQ] per head for ggml_flash_attn_ext_reduce_partials.
++static void a16_flash_attn_keyed_chunk(
++        ggml_tensor * dst,
++        int64_t ic_start, int64_t ic_end,
++        float * partials, int64_t partial_stride) {
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++
++    static constexpr int KV = ggml_fa_tile_config::KV;
++    const int64_t DK = k->ne[0], DV = v->ne[0], NH = q->ne[2];
++
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++
++    static thread_local std::vector<float> buf;
++    const size_t need = (size_t) (NH*DK + NH*KV + KV + NH*DV + KV*DV + KV*DK + DK);
++    if (buf.size() < need) buf.resize(need);
++    float * Q32 = buf.data();
++    float * KQ  = Q32 + NH*DK;
++    float * m32 = KQ  + NH*KV;
++    float * VKQ = m32 + KV;
++    float * V32 = VKQ + NH*DV;
++    float * K32 = V32 + KV*DV;
++    float * row = K32 + KV*DK;
++
++    float M[ggml_fa_tile_config::Q], S[ggml_fa_tile_config::Q];
++    for (int64_t h = 0; h < NH; h++) {
++        memcpy(Q32 + h*DK, (const char *) q->data + h*q->nb[2], DK*sizeof(float));
++        M[h] = -INFINITY;
++        S[h] = 0.0f;
++    }
++    memset(VKQ, 0, NH*DV*sizeof(float));
++
++    const ggml_fp16_t * mp = mask ? (const ggml_fp16_t *) mask->data : nullptr;
++
++    for (int64_t ic = ic_start; ic < ic_end; ic += KV) {
++        const int n = (int) std::min<int64_t>(KV, ic_end - ic);
++
++        bool any = false;
++        for (int tk = 0; tk < n; tk++) {
++            m32[tk] = mp ? GGML_CPU_FP16_TO_FP32(mp[ic + tk]) : 0.0f;
++            any = any || m32[tk] != -INFINITY;
++        }
++        for (int tk = n; tk < KV; tk++) m32[tk] = -INFINITY;
++        if (!any) continue;
++
++        // K tile, transposed so the keys are the contiguous dimension; a short last tile is zero padded
++        if (n < KV) memset(K32, 0, DK*KV*sizeof(float));
++        for (int tk = 0; tk < n; tk++) {
++            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) k->data + (ic + tk)*k->nb[1]), row, DK);
++            for (int64_t dk = 0; dk < DK; dk++) K32[dk*KV + tk] = row[dk];
++        }
++        memset(KQ, 0, NH*KV*sizeof(float));
++        simd_gemm(KQ, Q32, K32, NH, DK, KV);
++
++        for (int64_t h = 0; h < NH; h++) {
++            float * kq = KQ + h*KV;
++            for (int tk = 0; tk < KV; tk++) kq[tk] = m32[tk] == -INFINITY ? -INFINITY : kq[tk]*scale + m32[tk];
++            float tile_max;
++            ggml_vec_max_f32(KV, &tile_max, kq);
++            if (tile_max > M[h]) {
++                const float ms = expf(M[h] - tile_max);
++                ggml_vec_scale_f32(DV, VKQ + h*DV, ms);
++                S[h] *= ms;
++                M[h] = tile_max;
++            }
++            S[h] += ggml_vec_soft_max_f32(KV, kq, kq, M[h]);
++        }
++
++        for (int tk = 0; tk < n; tk++) {
++            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) v->data + (ic + tk)*v->nb[1]), V32 + tk*DV, DV);
++        }
++        if (n < KV) memset(V32 + n*DV, 0, (KV - n)*DV*sizeof(float));
++        simd_gemm(VKQ, KQ, V32, NH, KV, DV);
++    }
++
++    // sinks belong to the first key range only
++    if (sinks && ic_start == 0) {
++        for (int64_t h = 0; h < NH; h++) {
++            const float s = ((const float *) sinks->data)[h];
++            float ms = 1.0f, vs = 1.0f;
++            if (s > M[h]) {
++                ms = expf(M[h] - s);
++                M[h] = s;
++                ggml_vec_scale_f32(DV, VKQ + h*DV, ms);
++            } else {
++                vs = expf(s - M[h]);
++            }
++            S[h] = S[h]*ms + vs;
++        }
++    }
++
++    for (int64_t h = 0; h < NH; h++) {
++        float * partial = partials + h*partial_stride;
++        partial[0] = M[h];
++        partial[1] = S[h];
++        memcpy(partial + 2, VKQ + h*DV, DV*sizeof(float));
++    }
++}
++
++#if defined(__clang__) && defined(__ARM_NEON)
++__attribute__((target("fp16fml,fp16")))
++#endif
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9654,6 +9912,119 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
++
++#if defined(__clang__) && defined(__ARM_NEON)
++    const ggml_tensor *a16_mask=dst->src[3], *a16_sink=dst->src[4];
++    float a16_params[3];
++    memcpy(a16_params,dst->op_params,sizeof(a16_params));
++    static const bool check_pair=getenv("A16_CHECK")!=nullptr;
++    static const bool use_dual=getenv("A16_DUAL")!=nullptr;
++    // Long contexts: keys split across threads, all heads per thread (see a16_flash_attn_keyed_chunk).
++    // A16_KEYED is the smallest context that uses it; 0 turns it off. Measured: 3% slower than the paired
++    // kernel at 4.5K tokens of context, about 5% faster at 16K, so the default switches at 8K.
++    static const int keyed_min=getenv("A16_KEYED")?atoi(getenv("A16_KEYED")):8192;
++    if (keyed_min>0 && nek1>=keyed_min && !use_ref && !kv_rows && !dst->src[6] && !dst->src[7] &&
++        neq1==1 && neq3==1 && neq2<=(int64_t)ggml_fa_tile_config::Q && nek2==1 && nev2==1 && nek3==1 && nev3==1 &&
++        k->type==GGML_TYPE_F16 && v->type==GGML_TYPE_F16 && a16_params[1]==0 && a16_params[2]==0 &&
++        (!a16_mask || (a16_mask->ne[2]==1 && a16_mask->ne[3]==1 && a16_mask->type==GGML_TYPE_F16))) {
++        if(!ith && getenv("A16_TRACE")){static int once=0;if(!once++)fprintf(stderr,"A16 keyed attention %lld\n",(long long)nek1);}
++        const int64_t chunk_size=(nek1+nth-1)/nth;
++        const int64_t partial_size=2+DV;
++        float *partials_base=(float *)params->wdata+nth*(DK+2*DV+CACHE_LINE_SIZE_F32);
++        const int64_t ic_start=ith*chunk_size, ic_end=std::min(ic_start+chunk_size,nek1);
++        a16_flash_attn_keyed_chunk(dst,ic_start,std::max(ic_start,ic_end),partials_base+ith*partial_size,nth*partial_size);
++        ggml_barrier(params->threadpool);
++        ggml_flash_attn_ext_reduce_partials(params,dst,nth,chunk_size);
++        if(check_pair && !ith){
++            float mine[512];
++            const int64_t n=std::min<int64_t>(DV,512);
++            memcpy(mine,dst->data,n*sizeof(float));
++            ggml_barrier(params->threadpool);
++            ggml_compute_forward_flash_attn_ext_f16_one_chunk(params,dst,0,1,0,nek1,nullptr,0);
++            const float *ref=(const float*)dst->data;
++            double err=0,total=0;float mx=0;
++            for(int64_t i=0;i<n;i++){double diff=ref[i]-mine[i];err+=diff*diff;total+=double(ref[i])*ref[i];mx=std::max(mx,(float)fabs(diff));}
++            fprintf(stderr,"A16 keyed check %.9g %.9g %d\n",sqrt(err/(total+1e-30)),mx,(int)nek1);
++        } else if(check_pair) ggml_barrier(params->threadpool);
++        return;
++    }
++    if (use_dual && !use_ref && !kv_rows && !dst->src[6] && !dst->src[7] &&
++        neq1==1 && neq3==1 && neq2==64 && nek2==1 && nev2==1 && DK==512 && DV==512 &&
++        k->type==GGML_TYPE_F16 && v->type==GGML_TYPE_F16 && a16_params[1]==0 && a16_params[2]==0 &&
++        (!a16_mask || (a16_mask->ne[2]==1 && a16_mask->type==GGML_TYPE_F16))) {
++        const auto mask=a16_mask?(const ggml_fp16_t *)a16_mask->data:nullptr;
++        const auto sink=a16_sink?(const float*)a16_sink->data:nullptr;
++        if(!ith && getenv("A16_TRACE")){static int once=0;if(!once++)fprintf(stderr,"A16 paired attention %lld\n",(long long)nek1);}
++        for (int h=2*ith;h<64;h+=2*nth) {
++            alignas(64) __fp16 query[2][512];
++            alignas(64) float out[2][512]={};
++            float high[2]={-INFINITY,-INFINITY}, denom[2]={};
++            for(int j=0;j<2;j++) ggml_fp32_to_fp16_row((const float*)((const char*)q->data+(h+j)*nbq2),(ggml_fp16_t*)query[j],512);
++            for(int r=0;r<nek1;r++){
++                const float mv=mask?GGML_CPU_FP16_TO_FP32(mask[r]):0;
++                if(mv==-INFINITY)continue;
++                const __fp16 *pr=(const __fp16*)((const char*)k->data+r*nbk1);
++                float32x4_t sums[2][4]={};
++                for(int w=0;w<512;w+=16) {
++                    for(int b=0;b<2;b++){
++                        const auto key=vld1q_f16(pr+w+8*b);
++                        for(int j=0;j<2;j++){
++                            const auto x=vld1q_f16(query[j]+w+8*b);
++                            sums[j][2*b]=vfmlalq_low_f16(sums[j][2*b],key,x);
++                            sums[j][2*b+1]=vfmlalq_high_f16(sums[j][2*b+1],key,x);
++                        }
++                    }
++                }
++                float weights[2];
++                for(int j=0;j<2;j++){
++                    const float dot=vaddvq_f32(vaddq_f32(vaddq_f32(sums[j][0],sums[j][2]),vaddq_f32(sums[j][1],sums[j][3])));
++                    const float score=dot*a16_params[0]+mv;
++                    float factor=1,weight=1;
++                    if(score>high[j]){
++                        factor=expf(high[j]-score);
++                        high[j]=score;
++                        ggml_vec_scale_f32(512,out[j],factor);
++                    }else weight=expf(score-high[j]);
++                    weights[j]=weight;
++                    denom[j]=denom[j]*factor+weight;
++                }
++                const __fp16 *val=(const __fp16*)((const char*)v->data+r*nbv1);
++                for(int w=0;w<512;w+=8) {
++                    auto a=vld1q_f16(val+w);
++                    auto lo=vcvt_f32_f16(vget_low_f16(a)),hi=vcvt_f32_f16(vget_high_f16(a));
++                    for(int j=0;j<2;j++){
++                        float *p=out[j]+w;
++                        vst1q_f32(p,vfmaq_n_f32(vld1q_f32(p),lo,weights[j]));
++                        vst1q_f32(p+4,vfmaq_n_f32(vld1q_f32(p+4),hi,weights[j]));
++                    }
++                }
++            }
++            for(int j=0;j<2;j++){
++                if(sink){
++                    float f=1,wt=1;
++                    if(sink[h+j]>high[j]){
++                        f=expf(high[j]-sink[h+j]);
++                        ggml_vec_scale_f32(512,out[j],f);
++                    }else wt=expf(sink[h+j]-high[j]);
++                    denom[j]=denom[j]*f+wt;
++                }
++                ggml_vec_scale_f32(512,out[j],denom[j]==0?0:1.f/denom[j]);
++                if(check_pair && h==0 && j==0){
++                    ggml_compute_forward_flash_attn_ext_f16_one_chunk(params,dst,h+j,h+j+1,0,nek1,nullptr,0);
++                    const float *ref=(const float*)((char*)dst->data+(h+j)*nb1);
++                    double err=0,total=0;float mx=0;
++                    for(int i=0;i<512;i++) {
++                       double diff=ref[i]-out[j][i];err+=diff*diff; total+=double(ref[i])*ref[i];
++                       mx=std::max(mx,(float)fabs(diff));
++                    }
++                    fprintf(stderr,"A16 check %.9g %.9g %d\n",sqrt(err/(total+1e-30)),mx,(int)nek1);
++                }
++                memcpy((char*)dst->data+(h+j)*nb1,out[j],512*sizeof(float));
++            }
++        }
++        return;
++    }
++#endif
+     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+     if (use_split_kv_path) {
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..c1e1bbf 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -11,6 +11,53 @@
+ 
+ #include "arch-fallback.h"
+ 
++
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <vector>
++static const ggml_tensor *pair_weight=nullptr;
++static int pair_count=0;
++static int a16_turn=0;
++static bool a16_on=false;
++static bool test_ab=false;
++static void (*pair_start)(const float *,float *);
++static int (*pair_wait)();
++static void a16_setup(ggml_tensor *w,const void *data) {
++ const char *dll=getenv("A16_PAIR");
++ if(!dll || w->type!=GGML_TYPE_Q4_0 || strcmp(w->name,"output.weight") || w->ne[0]!=5120 || w->ne[1]!=129280)return;
++ int n=getenv("A16_N")?atoi(getenv("A16_N")):4096;
++ int m=getenv("A16_M")?atoi(getenv("A16_M")):2048;
++ GGML_ASSERT(n>=128 && m>=128 && n<=8192 && m<=16384 && n%128==0 && m%128==0);
++ HMODULE mod=LoadLibraryA(dll); GGML_ASSERT(mod);
++ auto init=(int(*)(int,int,const float *))GetProcAddress(mod,"pair_init");
++ pair_start=(void(*)(const float *,float *))GetProcAddress(mod,"pair_start");
++ pair_wait=(int(*)())GetProcAddress(mod,"pair_wait");
++ auto init4=(int(*)(int,int,const float *,const unsigned char *))GetProcAddress(mod,"pair4_init");
++ GGML_ASSERT((init||init4) && pair_start && pair_wait);
++ std::vector<float> rows((n+m)*5120);
++ ggml_get_type_traits(w->type)->to_float((const char *)data+w->nb[1]*(w->ne[1]-n-m),rows.data(),rows.size());
++ pair_count=init4?init4(n,m,rows.data(),(const unsigned char*)data+w->nb[1]*(w->ne[1]-n-m)):init(n,m,rows.data());
++ GGML_ASSERT(pair_count==n+m);
++ test_ab=getenv("A16_AB")!=nullptr;
++ pair_weight=w;
++}
++static ggml_backend_buffer_t a16_filebuffer(size_t size) {
++ char path[MAX_PATH]={}; char dir[MAX_PATH]={};
++ if (!GetTempPathA(MAX_PATH,dir) || !GetTempFileNameA(dir,"d41",0,path))return nullptr;
++ HANDLE h=CreateFileA(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
++ if(h==INVALID_HANDLE_VALUE)return nullptr;
++ HANDLE map=CreateFileMappingW(h,nullptr,PAGE_READWRITE,DWORD(size>>32),DWORD(size),nullptr);
++ CloseHandle(h);
++ if(!map)return nullptr;
++ void *ptr=MapViewOfFile(map,FILE_MAP_ALL_ACCESS,0,0,size);
++ CloseHandle(map);if(!ptr)return nullptr;
++ fprintf(stderr,"A16 temporary file mapping %zu MiB, %s\n",size>>20,path);
++ auto b=ggml_backend_cpu_buffer_from_ptr(ptr,size);
++ b->iface.free_buffer=[](ggml_backend_buffer_t x){UnmapViewOfFile(x->context);};
++ return b;
++}
+ #include <cmath>
+ #include <cstring>
+ #include <cassert>
+@@ -4708,7 +4755,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         const bool disable_chunking = ggml_is_numa();
+ 
+         // 4x chunks per thread
+-        const int64_t nr0 = ggml_nrows(op->src[0]);
++        const bool paired=src0==pair_weight && ne11==1 && ne12==1 && ne13==1;
++        if(paired && test_ab){
++            if(!ith){
++                int turn=(a16_turn++)%4;
++                a16_on=turn==1 || turn==2;
++            }
++            ggml_barrier(params->threadpool);
++        }
++        const bool split=paired && (!test_ab || a16_on);
++        if(split && ith==0)pair_start((const float*)src1->data,(float*)dst->data+ne01-pair_count);
++        const int64_t nr0 = ggml_nrows(op->src[0])-(split?pair_count:0);
+ 
+         int     nth_scaled  = nth * 4;
+         int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
+@@ -4777,6 +4834,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+         }
++        if(split && ith==0) GGML_ASSERT(pair_wait());
++        if(paired && ith==0 && test_ab)fprintf(stderr,"SPLIT %d\n",(int)split);
+     }
+ 
+     void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {
+@@ -4927,6 +4986,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ }  // namespace ggml::cpu::repack
+ 
+ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    if (getenv("A16_LITE") && cur->type!=GGML_TYPE_Q4_0) return nullptr;
+     // instance for Q1_0
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+@@ -5175,6 +5235,7 @@ static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buff
+     GGML_ASSERT(size == ggml_nbytes(tensor));
+ 
+     auto tensor_traits = (ggml::cpu::repack::tensor_traits_base *) tensor->extra;
++    a16_setup(tensor,data);
+     auto OK            = tensor_traits->repack(tensor, data, size);
+ 
+     GGML_ASSERT(OK == 0);
+@@ -5188,7 +5249,7 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
+ }
+ 
+ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
++    ggml_backend_buffer_t buffer = getenv("A16_DISK") && size>=(1<<26) ? a16_filebuffer(size) : ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+ 
+     if (buffer == nullptr) {
+         return nullptr;
+@@ -5211,6 +5272,7 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
+ namespace ggml::cpu::repack {
+ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
++        if (op->op == GGML_OP_MUL_MAT_ID) return false;
+         if (    op->op == GGML_OP_MUL_MAT &&
+                 op->src[0]->buffer &&
+                 (ggml_n_dims(op->src[0]) == 2) &&
+@@ -5275,3 +5337,4 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+ 
+     return &ggml_backend_cpu_buffer_type_repack;
+ }
++
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 89c8407..ed4fe6b 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2603,6 +2603,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
++    if (a16_overlap) ggml_build_forward_expand(gf, a16_overlap);
+ 
+     // benchmark only: the expert GEMMs use random ids, the router above is not changed
+     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index dd7b20a..da06057 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1133,6 +1133,7 @@ struct llm_graph_amax_src1 {
+ };
+ 
+ struct llm_graph_context {
++    ggml_tensor * a16_overlap = nullptr;
+     const llama_model & model;
+ 
+     const llama_hparams & hparams;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b..89332e4 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1524,6 +1524,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+     }
+ 
+     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
++    if (getenv("A16_Q4") && use_mmap && t_meta.type==GGML_TYPE_Q5_K
++            && (ggml_n_dims(&t_meta)==2 || (ggml_n_dims(&t_meta)==3 && getenv("A16_Q4A") && strstr(t_meta.name,"attn_output_a")))
++            && (!getenv("A16_LITE") || strcmp(t_meta.name,"output.weight")==0 || strstr(t_meta.name,"_shexp.weight"))
++            && strstr(t_meta.name,"token_embd")==nullptr && t_meta.ne[1]%8==0) {
++        t_meta.type=GGML_TYPE_Q4_0;
++        t_meta.nb[0]=ggml_type_size(t_meta.type);
++        t_meta.nb[1]=ggml_row_size(t_meta.type,t_meta.ne[0]);
++        t_meta.nb[2]=t_meta.nb[1]*t_meta.ne[1];
++        t_meta.nb[3]=t_meta.nb[2]*t_meta.ne[2];
++    }
+ 
+     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+     if (buft == nullptr) {
+@@ -1891,6 +1901,80 @@ bool llama_model_loader::load_all_data(
+         if (from_mapping) {
+             const auto & mapping = mappings.at(weight->idx);
+             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
++            if (getenv("A16_Q4") && cur->type==GGML_TYPE_Q4_0 && weight->tensor->type==GGML_TYPE_Q5_K) {
++                if (!cur->data && ggml_n_dims(cur)==3) {
++                    // 3-D tensors are not taken by the repack buffer: give this one private memory of its own
++                    static std::vector<ggml_backend_buffer_t> keep;
++                    void * mem=_aligned_malloc(n_size+64,64);
++                    if (!mem) throw std::runtime_error("A16 Q4: out of memory");
++                    keep.push_back(ggml_backend_cpu_buffer_from_ptr(mem,n_size+64));
++                    ggml_backend_tensor_alloc(keep.back(),cur,mem);
++                }
++                if (!cur->data) throw std::runtime_error("A16 Q4 requires CPU repacking");
++                const auto n=ggml_nelements(cur);
++                const auto traits=ggml_get_type_traits(GGML_TYPE_Q5_K);
++                const auto block=traits->blck_size;
++                const int64_t step=262144;
++                std::vector<float> tmp(step);
++                std::vector<uint8_t> pack(n_size);
++                // Round 5 experiment: A16_QSIM=<bits> stores a <bits>-bit quantization (per block of 32, scale
++                // chosen by error search) in the Q4_0 container, to measure what fewer bits would cost before
++                // any new kernel exists. A16_QSIM_MATCH limits it to tensors whose name contains one of the
++                // comma separated strings. A16_QSIM=4 is plain Q4_0 with the scale search.
++                int sim_bits=getenv("A16_QSIM")?atoi(getenv("A16_QSIM")):0;
++                if (sim_bits && getenv("A16_QSIM_MATCH")) {
++                    std::string m=getenv("A16_QSIM_MATCH");bool hit=false;size_t pos=0;
++                    while (pos<=m.size()) {
++                        const size_t e=m.find(',',pos);
++                        const std::string part=m.substr(pos,e==std::string::npos?std::string::npos:e-pos);
++                        if (!part.empty() && strstr(ggml_get_name(cur),part.c_str())) hit=true;
++                        if (e==std::string::npos) break;
++                        pos=e+1;
++                    }
++                    if (!hit) sim_bits=0;
++                }
++                for (int64_t off=0;off<n;off+=step) {
++                    const int64_t len=std::min(step,n-off);
++                    traits->to_float(data+off/block*traits->type_size,tmp.data(),len);
++                    uint8_t * out=pack.data()+ggml_row_size(cur->type,off);
++                    if (sim_bits<2 || sim_bits>4) {
++                        ggml_get_type_traits(cur->type)->from_float_ref(tmp.data(),out,len);
++                        continue;
++                    }
++                    const int N=1<<(sim_bits-1);
++                    for (int64_t b=0;b<len/32;b++) {
++                        const float * x=tmp.data()+b*32;
++                        float amax=0,vmax=0;
++                        for (int i=0;i<32;i++) if (fabsf(x[i])>amax) { amax=fabsf(x[i]);vmax=x[i]; }
++                        uint8_t * blk=out+b*18;
++                        if (amax==0) { memset(blk,0,2);memset(blk+2,0x88,16);continue; }
++                        float best_err=1e30f,best_d=vmax/-(float)N;
++                        for (int c=0;c<10;c++) {
++                            // store the scale the way the kernel will read it
++                            const float d=ggml_fp16_to_fp32(ggml_fp32_to_fp16((vmax/-(float)N)*(1.0f-0.045f*c)));
++                            if (d==0) continue;
++                            const float id=1.0f/d;float err=0;
++                            for (int i=0;i<32;i++) {
++                                int q=(int)lroundf(x[i]*id);
++                                q=q<-N?-N:q>N-1?N-1:q;
++                                const float e=x[i]-q*d;err+=e*e;
++                            }
++                            if (err<best_err) { best_err=err;best_d=d; }
++                        }
++                        const ggml_fp16_t h=ggml_fp32_to_fp16(best_d);
++                        memcpy(blk,&h,2);
++                        const float d=ggml_fp16_to_fp32(h),id=d?1.0f/d:0;
++                        for (int i=0;i<16;i++) {
++                            int q0=(int)lroundf(x[i]*id),q1=(int)lroundf(x[i+16]*id);
++                            q0=q0<-N?-N:q0>N-1?N-1:q0;q1=q1<-N?-N:q1>N-1?N-1:q1;
++                            blk[2+i]=(uint8_t)((q0+8)|((q1+8)<<4));
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(cur,pack.data(),0,n_size);
++                size_done+=ggml_nbytes(weight->tensor);
++                continue;
++            }
+ 
+             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
+             ggml_backend_buffer_t buf_mmap = nullptr;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 1264348..80ef0ed 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2067,6 +2067,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         ggml_backend_dev_memory(cpu_dev, &free, &total);
+         prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
+     }
++    if (std::getenv("A16_SKIP_WARM_READ")) prefetch = false;
+     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+diff --git a/src/models/deepseek41.cpp b/src/models/deepseek41.cpp
+index 4da0080..8fc6f47 100644
+--- a/src/models/deepseek41.cpp
++++ b/src/models/deepseek41.cpp
+@@ -1196,6 +1196,14 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+             exp_probs_b = layer.ffn_exp_probs_b_vl;
+         }
+ 
++        ggml_tensor * ffn_shexp = build_ffn(cur,
++                layer.ffn_up_shexp, nullptr,
++                layer.ffn_gate_shexp, nullptr,
++                layer.ffn_down_shexp, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_shexp, "ffn_shexp", il);
++
++        if (getenv("A16_OVERLAP")) a16_overlap = ffn_shexp;
+         // the reference normalizes only when it routes to more than one expert
+         ggml_tensor * moe_out = build_moe_ffn(cur,
+                 layer.ffn_gate_inp,
+@@ -1204,19 +1212,13 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+                 layer.ffn_down_exps,
+                 exp_probs_b,
+                 n_expert, hparams.n_expert_used(),
+-                LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
++                LLM_FFN_SILU, hparams.expert_weights_norm && (hparams.n_expert_used() > 1 || std::getenv("A16_NORMALIZE_ONE")),
+                 hparams.expert_weights_scale,
+                 (llama_expert_gating_func_type) hparams.expert_gating_func,
+                 il, logits);
+         cb(moe_out, "ffn_moe_out", il);
+ 
+-        ggml_tensor * ffn_shexp = build_ffn(cur,
+-                layer.ffn_up_shexp, nullptr,
+-                layer.ffn_gate_shexp, nullptr,
+-                layer.ffn_down_shexp, nullptr,
+-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-        cb(ffn_shexp, "ffn_shexp", il);
+-
++        a16_overlap = nullptr;
+         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);
+ 
+@@ -1245,3 +1247,4 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+         res->t_logits = cur;
+     }
+ }
++
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0be126f..390e378 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3651,6 +3651,10 @@ private:
+ 
+                         slot->prompt.clear();
+                         slot->prompt.tokens = std::move(restored);
++                        // A slot file does not record the adapters its state was computed with. In a fresh
++                        // process the slot would count as "no adapters", and with --lora the first request
++                        // then discards everything that was just restored. Assume this server's own adapters.
++                        slot->prompt.lora = params_base.lora_adapters;
+                     } catch (const std::exception & err) {
+                         slot->prompt_clear();
+                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);

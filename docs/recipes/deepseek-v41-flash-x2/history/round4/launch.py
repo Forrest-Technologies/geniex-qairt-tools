@@ -1,0 +1,11 @@
+from pathlib import Path
+s=Path('round4/before.py').read_text()
+s=s.replace("args=parser.parse_args()",'''parser.add_argument('--vector',action='store_true',help='Use the Snapdragon X2 paired attention and vectorized IQ1_S build')
+args=parser.parse_args()''').replace('if args.hybrid or args.compact:', 'if args.hybrid or args.compact or args.vector:').replace("    backend='round3/bin'","    backend='round4/bin' if args.vector else 'round3/bin'").replace("'A16_PAIR','A16_DISK'","'A16_DUAL','A16_CHECK','A16_PAIR','A16_DISK'").replace("    if args.compact:os.environ", "    if args.vector:os.environ['A16_DUAL']='1'\n    if args.compact:os.environ")
+s=s.replace("if args.hybrid:name+=", "if args.vector:name+='-vector'\nif args.hybrid:name+=")
+Path('run.py').write_text(s)
+Path('Chat-Vector.cmd').write_text(Path('Chat-Turbo.cmd').read_text().replace('--accelerate','--vector'))
+s=Path('round3/quiet.py').read_text().replace("'quiettriple'","'vector'").replace("'quietcpu'","'old'").replace("['--hybrid']","['--vector']")
+Path("round4/compare.py").write_text(s)
+s=Path('round3/quiet_summary.py').read_text().replace('quietcpuAB','oldAB').replace('quiettripleAB','vectorAB')
+Path("round4/summary.py").write_text(s)
