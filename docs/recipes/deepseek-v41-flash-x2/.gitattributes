@@ -1,0 +1,5 @@
+# the patch must stay LF or it will not apply to the LF sources of llama.cpp
+*.patch text eol=lf
+# measured inputs: byte-exact, or the perplexity figure changes
+*.profile binary
+run/ppl.txt -text

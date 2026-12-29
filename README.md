@@ -95,6 +95,14 @@ dotnet test  qairt-tui.slnx
   falling back to a size/quant heuristic when unmeasured. Only Q4_0 GGUF has real NPU kernels; other
   quants fall back to CPU, so "auto" is the recommended policy over forcing `npu` everywhere.
 
+## Recipes
+
+Models that need more than the TUI's standard path are written up under `docs/recipes`:
+
+- [DeepSeek V4.1 Flash 1214 (748B, OpenUncensored) on a Snapdragon X2 laptop](docs/recipes/deepseek-v41-flash-x2/README.md):
+  a 168 GB mixture-of-experts model on 48 GB of RAM at 15 to 17 tok/s, with a patched llama.cpp on the
+  CPU. One setup script, pinned downloads, and the measurements behind every setting.
+
 ## Security notes
 
 - The HF token and any endpoint API keys are stored **in plaintext** in `~/.gqt/settings.json`. This
